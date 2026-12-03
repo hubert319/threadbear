@@ -159,7 +159,7 @@ export const poolsPart = {
 
   // Start in the named, folder or default pool. An advertised model limits
   // the pick to its logins, with other pools considered for an implicit pick.
-  pickForNew(this: Runner, p: { poolId?: string; cwd: string; model?: string; modelFallback?: boolean; provider?: Provider; onlyProvider?: Provider }): { poolId?: string; accountId: string; useDefaultModel?: true } | undefined {
+  pickForNew(this: Runner, p: { poolId?: string; cwd: string; model?: string; modelFallback?: boolean; provider?: Provider; onlyProvider?: Provider; probed?: boolean }): { poolId?: string; accountId: string; useDefaultModel?: true } | undefined {
     const accounts = this.usableAccounts().filter((a) => !p.onlyProvider || a.provider === p.onlyProvider);
     const pools = this.pools().filter((x) => poolAccounts(x, accounts).length);
     const named = p.poolId !== undefined;
@@ -182,8 +182,10 @@ export const poolsPart = {
       // An unresolved ACP login can still publish the requested picker
       // id, even if another login already lists it as a resolved alias.
       if (!matches.some((a) => pickerModelRow(a, model))) {
+        // Once probed, a list that still won't load (a CLI that exits, 3 Dec)
+        // only holds a model nothing else offers.
         const cold = members.filter((a) => a.models === undefined && a.provider !== 'claude' && a.provider !== 'codex');
-        if (cold.length) throw new ModelListsPending(cold);
+        if (cold.length && !(p.probed && matches.length)) throw new ModelListsPending(cold);
       }
       const pooled = matches.filter((a) => pooledIds.has(a.id));
       const known = pooled.length ? pooled : matches;
