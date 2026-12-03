@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { readYearToken } from '../../year-token.ts';
-import { denySecrets } from '../../secrets-guard.ts';
+import { denySecrets, protectedRunnerPaths, unsafeSecretsSandbox } from '../../secrets-guard.ts';
+import { defaultHome } from '../../config.ts';
+import { nativeSandboxProblem } from '../../sandbox-ready.ts';
 import { denyWaitLoop } from '../../wait-loops.ts';
 import os from 'node:os';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
@@ -20,13 +22,15 @@ import { groupSpawner, type ProcessRegistry } from '../../proc.ts';
 import { prepareImageForModel } from '../../media.ts';
 import { placePictures } from '../../pictures.ts';
 import { EDIT_TOOLS, cardDecisive, cardInput, toolTitle, tooLongForCard } from '../../tools.ts';
-import { codeWriteNote, codeWriteReason, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
+import { agentPath, agentPaths, codeWriteNote, codeWriteReason, inPatchFolder, PATCH_FOLDER_REFUSED, patchFolderDenies, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
+import { exposure, sessionExposed } from '../../patch-exposure.ts';
 import path from 'node:path';
 import { RUNNER_VERSION } from '../../config.ts';
 import { stripModelSuffix } from '../../accounts.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, endTurnMessageStands, endTurnWantsReply, needsFromTool, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, missingLinksNudge, owedReplyAfterCompact, replyAsks, replyAsksNudge, WakeRead } from '../../needs.ts';
 import { missingFileLinks } from '../../highlights.ts';
 import { CLAUDE_COORDINATOR_BUILTINS, HELPER_REPORT, coordinatorTool, isHelperQuestionTool } from './coordinator.ts';
+import { shareClaudeHome } from '../../claude-home-share.ts';
 
 // Variables a parent Claude Code session sets for its own children. If the
 // runner was started from inside one (tests, a terminal in T3), they would
@@ -152,6 +156,8 @@ export function sdkPermissionMode(mode: PermissionMode): 'bypassPermissions' | '
 // for one it kept back anyway (from Codex's review), and the limit is so a
 // frame that never comes can't keep a turn from ending.
 const UNREAD_REFUSALS = 2;
+// Messages sent that the CLI may not have started on, kept at most.
+const PENDING_CAP = 1000;
 
 // Streaming input for query(): the runner pushes one user message per turn
 // and ends it to let the CLI exit.
@@ -191,13 +197,25 @@ export type ClaudeAdapterDeps = {
   log: Logger;
   queryFn?: typeof sdkQuery;
   // In-process MCP servers for a thread's session (the threadbear tools).
-  mcpServersFor?: (threadId: string) => Record<string, McpServerConfig>;
+  mcpServersFor?: (threadId: string, opts?: { coordinator?: boolean }) => Record<string, McpServerConfig>;
   // Tools that ask Mike even in a thread with full access.
   alwaysAsk?: Set<string>;
   // Tools that never ask, whatever the mode (NEVER_ASK_TOOLS).
   neverAsk?: Set<string>;
   // One reply (needs.ts), read when a session starts, as its end_turn is.
   oneReply?: () => boolean;
+  // Tests: the platform whose native sandbox rules apply, and why that
+  // sandbox can't run here (sandbox-ready.ts), undefined when it can.
+  platform?: NodeJS.Platform;
+  sandboxProblem?: () => string | undefined;
+  // ~/.claude: an extra local Claude login shares CLAUDE.md, skills/ and
+  // projects/<slug>/memory/ from here before starting a session (claude-home-share.ts).
+  claudeMainDir?: string;
+  // The memory vault is the one memory store (experiments/memoryVault.md, "One
+  // store"): true once Claude's memory folders are reconciled into it, read
+  // as each session starts, which then runs with Claude Code's own
+  // auto-memory off so the vault's remember tool is the one way to save.
+  autoMemoryOff?: () => boolean;
 };
 
 export class ClaudeAdapter implements AgentAdapter {
@@ -416,7 +434,11 @@ const QUEUE_HOOK_MATCHER = [...ASKS_IN_ASK, 'mcp__.*'].join('|');
 // Tools that only read, checked for the secrets folder (secrets-guard.ts) on
 // every session: one on Full can be lowered mid-session, and the matcher is
 // fixed when it starts. The hook returns at once on Full.
-const SECRETS_ONLY_TOOLS = ['Read', 'Grep', 'Glob', 'LS', 'NotebookRead'];
+// The tools that run a shell command: PowerShell (Claude can offer it
+// wherever pwsh is) and Monitor take the same sandbox and secrets checks as
+// Bash (onSecretsCall). Bash is in the matcher already, through ASKS_IN_ASK.
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell', 'Monitor']);
+const SECRETS_ONLY_TOOLS = ['Read', 'Grep', 'Glob', 'LS', 'NotebookRead', 'PowerShell', 'Monitor'];
 
 // A queued call as a card listed it: its tool, its whole input and
 // whether it wrote code then. An allow holds only for exactly that.
@@ -443,7 +465,16 @@ class ClaudeSession implements AgentSession {
   private q!: Query;
   private abort = new AbortController();
   private normalizer: ClaudeNormalizer;
-  private mode: PermissionMode;
+  private modeNow!: PermissionMode;
+  // Every change of mode opens or closes the session's window, where it has
+  // one (syncSessionWindow).
+  private get mode(): PermissionMode {
+    return this.modeNow;
+  }
+  private set mode(m: PermissionMode) {
+    this.modeNow = m;
+    this.syncSessionWindow();
+  }
   // The permission mode each Edit and Write call went through on, by tool
   // use id, from its PreToolUse hook (and lowered by its approval card):
   // 'full' only when the runner and the CLI were both on Full access then.
@@ -524,25 +555,45 @@ class ClaudeSession implements AgentSession {
     this.sink = sink;
     this.deps = deps;
     this.mode = opts.permissionMode;
-    this.normalizer = new ClaudeNormalizer(fileContext(opts.cwd, opts.mediaDir, opts.blobsDir));
+    this.normalizer = new ClaudeNormalizer(fileContext(opts.cwd, opts.mediaDir, opts.blobsDir, undefined, opts.account.configDir));
     this.exitPromise = new Promise((r) => (this.resolveExit = r));
   }
 
   start(): void {
     const { opts, deps } = this;
+    if (deps.claudeMainDir) {
+      const report = shareClaudeHome(deps.claudeMainDir, opts.account.configDir, { cwd: opts.cwd });
+      if (report.changes.length) deps.log.info('claude login shared with ~/.claude', { account: opts.account.id, changes: report.changes });
+      if (report.skipped.length) deps.log.debug('claude login: left as it was', { account: opts.account.id, skipped: report.skipped });
+    }
     const env = cliEnv(opts.account);
     this.oneReply = deps.oneReply?.() === true;
     const untrusted = opts.untrustedProjectSettings;
+    // Claude's native sandbox confines Ask/Auto shells on macOS and Linux.
+    // On Windows it isn't available yet, and Mike chose (1 Dec 2026) to keep
+    // Ask/Auto shells there behind the text guard alone until it is, rather
+    // than refuse them (Daybreak finding 195; docs/protocol/tools.md).
+    this.platform = deps.platform ?? process.platform;
+    this.syncSessionWindow();
+    this.nativeSandbox = this.platform !== 'win32';
+    this.secretsSandbox = this.nativeSandbox && opts.permissionMode !== 'full';
+    // Where it should apply but can't run (a Linux box without working
+    // bubblewrap), sessions still start; restricted shells are refused with
+    // why, as failIfUnavailable would refuse the whole CLI instead.
+    this.sandboxProblem = this.nativeSandbox ? (deps.sandboxProblem ?? (() => nativeSandboxProblem(deps.platform ?? process.platform)))() : undefined;
+    if (this.sandboxProblem) this.secretsSandbox = false;
     const options: Options = {
       cwd: opts.cwd,
       pathToClaudeCodeExecutable: deps.claudePath,
       env: {
         ...env,
         CLAUDE_CODE_TERMINAL_MCP_TOOLS: terminalMcpTools(env.CLAUDE_CODE_TERMINAL_MCP_TOOLS, this.oneReply),
+        ...(deps.autoMemoryOff?.() ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } : {}),
         ...opts.env,
         ...(untrusted || isHome(opts.cwd) ? { CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD: '1' } : {}),
       },
       ...(untrusted ? untrustedSettings(opts.cwd, untrusted) : trustedSettings(opts.cwd)),
+      ...(this.secretsSandbox ? { sandbox: this.sandboxSettings() } : {}),
       systemPrompt: { type: 'preset', preset: 'claude_code', ...(opts.instructions ? { append: opts.instructions } : {}) },
       includePartialMessages: true,
       thinking: { type: 'adaptive', display: 'summarized' },
@@ -576,7 +627,7 @@ class ClaudeSession implements AgentSession {
           // access (secrets-guard.ts), and refuses a background wait loop,
           // which would keep the thread from hibernating (wait-loops.ts).
           // After onQueuedCall, which notes every call it sees.
-          { matcher: [QUEUE_HOOK_MATCHER, ...SECRETS_ONLY_TOOLS].join('|'), hooks: [async (input) => this.onSecretsCall(input) ?? this.onQueuedCall(input) ?? this.onWaitLoop(input) ?? this.onEditCall(input)] },
+          { matcher: [QUEUE_HOOK_MATCHER, ...SECRETS_ONLY_TOOLS].join('|'), hooks: [async (input) => (await this.onSecretsCall(input)) ?? this.onQueuedCall(input) ?? this.onMcpCall(input) ?? this.onWaitLoop(input) ?? this.onEditCall(input)] },
           // A Chrome session switched to Auto keeps the tools until its CLI
           // restarts without them: refused meanwhile, as Auto reads untrusted text.
           ...(chromeAllowed(opts) ? [{ matcher: `${CHROME_TOOLS}.*`, hooks: [async () => (this.mode === 'auto' ? { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: CHROME_IN_AUTO } } : {})] }] : []),
@@ -597,7 +648,7 @@ class ClaudeSession implements AgentSession {
     // Native Claude Code defaults to Bash for search. Name Grep and Glob
     // as available tools without pre-approving them via allowedTools.
     if (opts.coordinator?.role === 'coordinator') options.tools = [...CLAUDE_COORDINATOR_BUILTINS];
-    const servers = deps.mcpServersFor?.(opts.threadId);
+    const servers = deps.mcpServersFor?.(opts.threadId, { coordinator: opts.coordinator?.role === 'coordinator' });
     if (servers && Object.keys(servers).length) options.mcpServers = servers;
     this.hasEndTurn = opts.coordinator?.role === 'helper' ? false : Object.keys(servers ?? {}).some((k) => END_TURN_FULL_NAME.startsWith(`mcp__${k}__`));
     if (opts.model) options.model = opts.model;
@@ -722,8 +773,20 @@ class ClaudeSession implements AgentSession {
   // "ask" goes to canUseTool whatever allow rule ("Always allow", the
   // user's settings) or auto classifier would have let it through, so an
   // edit of a file that runs as code gets a card in Ask and Auto.
-  private onEditCall(input: HookInput): { hookSpecificOutput?: { hookEventName: 'PreToolUse'; permissionDecision: 'ask'; permissionDecisionReason: string } } {
+  // Below Full access, an edit of a patch folder (any `.threadbear`) is
+  // refused outright, whatever any rule says: a trusted repo's patches load
+  // as they are (code-writes.ts, inPatchFolder). The rest, from the check
+  // to its result, is a window in which a link swapped under the path
+  // could still land it in one, which patch trust watches for
+  // (patch-exposure.ts).
+  private onEditCall(input: HookInput): { hookSpecificOutput?: { hookEventName: 'PreToolUse'; permissionDecision: 'ask' | 'deny'; permissionDecisionReason: string } } {
     const call = input as { tool_name?: string; tool_use_id?: string; tool_input?: unknown; permission_mode?: string };
+    if (call.tool_name === 'NotebookEdit' && this.mode !== 'full' && typeof call.tool_use_id === 'string') {
+      const nb = (call.tool_input as { notebook_path?: unknown } | undefined)?.notebook_path;
+      if (typeof nb === 'string' && nb && agentPaths(this.opts.cwd, nb).some((f) => inPatchFolder(f))) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: PATCH_FOLDER_REFUSED } };
+      this.openEditWindow(call.tool_use_id);
+      return {};
+    }
     if (typeof call.tool_name !== 'string' || !EDIT_TOOLS.has(call.tool_name) || typeof call.tool_use_id !== 'string') return {};
     const id = call.tool_use_id;
     // Both sides on Full access: the runner's mode, and the CLI's own for
@@ -733,17 +796,118 @@ class ClaudeSession implements AgentSession {
     this.noteWriteMode(id, full ? 'full' : this.mode === 'full' ? 'ask' : this.mode);
     if (this.mode === 'full') return {};
     const file = this.editTarget(call.tool_input);
+    const named = (call.tool_input as { file_path?: unknown } | undefined)?.file_path;
+    if (typeof named === 'string' && named && agentPaths(this.opts.cwd, named).some((f) => inPatchFolder(f))) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: PATCH_FOLDER_REFUSED } };
+    this.openEditWindow(id);
     const kind = file ? this.runsAsCode(file) : false;
     if (!kind) return {};
     this.codeWrites.add(id);
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: codeWriteReason(kind) } };
   }
 
-  private onSecretsCall(input: HookInput): { hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'deny'; permissionDecisionReason: string } } | undefined {
+  // Below Full access, another server's MCP tool runs outside the sandbox
+  // and may write files: one whose input names a `.threadbear` folder is
+  // refused, and the rest are each a window patch trust watches, from here
+  // to the result (patch-exposure.ts). Threadbear's own tools write no
+  // patch files.
+  private onMcpCall(input: HookInput): { hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'deny'; permissionDecisionReason: string } } | undefined {
+    if (this.mode === 'full') return undefined;
+    const call = input as { tool_name?: string; tool_use_id?: string; tool_input?: unknown };
+    if (typeof call.tool_name !== 'string' || !call.tool_name.startsWith('mcp__') || call.tool_name.startsWith('mcp__threadbear__')) return undefined;
+    let text: string;
+    try {
+      text = JSON.stringify(call.tool_input ?? null) ?? '';
+    } catch {
+      text = '.threadbear';
+    }
+    if (/\.threadbear/i.test(text)) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: PATCH_FOLDER_REFUSED } };
+    if (typeof call.tool_use_id === 'string') this.openEditWindow(call.tool_use_id);
+    return undefined;
+  }
+
+  private secretsSandbox = false;
+  private nativeSandbox = true;
+  private platform: NodeJS.Platform = process.platform;
+  private sandboxProblem: string | undefined;
+
+  private sandboxSettings(): NonNullable<Options['sandbox']> {
+    const protectedPaths = protectedRunnerPaths(this.opts.env?.THREADBEAR_HOME ?? defaultHome());
+    return {
+      enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false,
+      allowUnsandboxedCommands: false, excludedCommands: [],
+      enableWeakerNestedSandbox: false, allowNestedUserNamespaces: false, allowAppleEvents: false,
+      filesystem: { allowWrite: [...new Set([path.parse(this.opts.cwd).root, path.parse(os.homedir()).root, path.parse(os.tmpdir()).root])], denyRead: protectedPaths.secrets, denyWrite: [...protectedPaths.secrets, ...protectedPaths.tools, ...protectedPaths.home, ...this.patchDenies()], disabled: false },
+      network: { allowedDomains: ['*'], allowAllUnixSockets: true, allowLocalBinding: true },
+    };
+  }
+
+
+  private patchDenies(): string[] {
+    return patchFolderDenies(this.platform, this.opts.cwd);
+  }
+
+  // Edit calls below Full access whose result hasn't come: each a window
+  // patch trust watches (onEditCall).
+  private editWindows = new Map<string, () => void>();
+  private editWindowStarts = new Map<string, number>();
+  private openEditWindow(id: string): void {
+    if (this.editWindows.has(id)) return;
+    this.editWindows.set(id, exposure().begin());
+    this.editWindowStarts.set(id, Date.now());
+  }
+  private closeEditWindow(id: string): void {
+    this.editWindows.get(id)?.();
+    this.editWindows.delete(id);
+    this.editWindowStarts.delete(id);
+  }
+  private closeEditWindows(): void {
+    for (const close of this.editWindows.values()) close();
+    this.editWindows.clear();
+    this.editWindowStarts.clear();
+  }
+  private closeStaleEditWindows(): void {
+    const old = Date.now() - 60 * 60_000;
+    for (const [id, at] of this.editWindowStarts) if (at < old) this.closeEditWindow(id);
+  }
+
+  // Where the sandbox can't keep every patch folder out of reach (Linux's
+  // exact paths, Windows' none), the whole time the session is below Full
+  // access is a window patch trust watches (patch-exposure.ts).
+  private sessionWindow: (() => void) | undefined;
+  private syncSessionWindow(): void {
+    const open = !this.exited && this.mode !== 'full' && sessionExposed(this.platform);
+    if (open && !this.sessionWindow) this.sessionWindow = exposure().begin();
+    else if (!open && this.sessionWindow) {
+      this.sessionWindow();
+      this.sessionWindow = undefined;
+    }
+  }
+
+  private async onSecretsCall(input: HookInput): Promise<{ hookSpecificOutput: { hookEventName: 'PreToolUse'; permissionDecision: 'deny'; permissionDecisionReason: string } } | undefined> {
     if (this.mode === 'full') return undefined;
     const call = input as { tool_name?: string; tool_input?: unknown; cwd?: string };
-    const home = this.opts.env?.THREADBEAR_HOME;
-    if (!home || typeof call.tool_name !== 'string' || !call.tool_input || typeof call.tool_input !== 'object') return undefined;
+    const home = this.opts.env?.THREADBEAR_HOME ?? defaultHome();
+    if (typeof call.tool_name !== 'string' || !call.tool_input || typeof call.tool_input !== 'object') return undefined;
+    if (this.nativeSandbox && SHELL_TOOLS.has(call.tool_name)) {
+      if (this.sandboxProblem) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Shell commands without Full access need Claude's sandbox, which can't run on this machine: ${this.sandboxProblem}. Use Full access for shell commands here, or set up the sandbox (bubblewrap and socat).` } };
+      if (!this.secretsSandbox) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'The native sandbox policy is still changing. Retry once the permission switch has finished.' } };
+      if ((call.tool_input as Record<string, unknown>).dangerouslyDisableSandbox === true) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'A thread without Full access cannot bypass its secrets sandbox.' } };
+      let why: string | undefined;
+      try {
+        // getSettings is present on the shipped SDK runtime and wraps the
+        // CLI's get_settings control message; older versions fail closed.
+        const q = this.q as Query & { getSettings?: () => Promise<{ effective?: unknown }> };
+        if (!q.getSettings) throw new Error('No effective settings API');
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const settings = await Promise.race([q.getSettings(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Settings lookup timed out')), 2000); })]);
+          why = unsafeSecretsSandbox(settings.effective, home, this.patchDenies());
+        } finally { if (timer) clearTimeout(timer); }
+      } catch {
+        why = "This Claude version could not confirm its effective sandbox settings. Restricted shell tools are blocked; update Claude or use Full access.";
+      }
+      if (why) return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
+    }
     const why = denySecrets(call.tool_name, call.tool_input as Record<string, unknown>, home, typeof call.cwd === 'string' ? call.cwd : undefined);
     return why ? { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } } : undefined;
   }
@@ -856,7 +1020,7 @@ class ClaudeSession implements AgentSession {
 
   private editTarget(input: unknown): string | undefined {
     const file = (input as { file_path?: unknown } | undefined)?.file_path;
-    return typeof file === 'string' && file ? path.resolve(this.opts.cwd, file) : undefined;
+    return typeof file === 'string' && file ? agentPath(this.opts.cwd, file) : undefined;
   }
 
   private runsAsCode(file: string): CodeWrite {
@@ -886,11 +1050,26 @@ class ClaudeSession implements AgentSession {
           this.endTurnAsks.clear();
           this.endTurnInputs.clear();
           this.openCalls.clear();
+          // Not every call's window: a background subagent's may still be
+          // running. Only ones open long enough to be lost.
+          this.closeStaleEditWindows();
           this.checkedCalls.clear();
         }
         this.noteLifecycle(msg as Record<string, unknown>);
         this.noteCalls(msg as Record<string, unknown>);
-        for (let out of this.normalizer.handle(msg as Record<string, unknown>)) {
+        // One frame the normaliser can't read (a tool input of a shape it
+        // didn't expect) is left out, as Codex's and ACP's readers do, rather
+        // than closing the CLI and failing the turn. Not a result: the turn
+        // has to end.
+        let outs: ReturnType<ClaudeNormalizer['handle']>;
+        try {
+          outs = this.normalizer.handle(msg as Record<string, unknown>);
+        } catch (e) {
+          if ((msg as { type?: string }).type === 'result') throw e;
+          this.deps.log.warn('claude message left out: it could not be read', { threadId: this.opts.threadId, type: String((msg as { type?: unknown }).type), error: e instanceof Error ? e.message : String(e) });
+          continue;
+        }
+        for (let out of outs) {
           // The mode the call went through on, recorded at the call.
           if (out.kind === 'wrote') {
             const mode = this.writeModes.get(out.itemId);
@@ -898,6 +1077,7 @@ class ClaudeSession implements AgentSession {
           } else if (out.kind === 'event' && out.event.type === 'tool.result') {
             this.writeModes.delete(out.event.itemId);
             this.codeWrites.delete(out.event.itemId);
+            this.closeEditWindow(out.event.itemId);
             this.openCalls.delete(out.event.itemId);
             this.queuedAnswers.delete(out.event.itemId);
             this.checkedCalls.delete(out.event.itemId);
@@ -951,6 +1131,8 @@ class ClaudeSession implements AgentSession {
       if (tail && !error.message.includes(tail)) error = new Error(`${error.message}\n${tail}`);
     } finally {
       this.exited = true;
+      this.closeEditWindows();
+      this.syncSessionWindow();
       for (const ws of this.toolWaiters.values()) ws.forEach((w) => w());
       this.toolWaiters.clear();
       this.resolveExit();
@@ -964,6 +1146,14 @@ class ClaudeSession implements AgentSession {
   // answered, for a CLI that folded several into one and reported on one.
   private noteLifecycle(msg: Record<string, unknown>): void {
     if (msg.parent_tool_use_id) return;
+    // A CLI that has sent no lifecycle frame yet: its agent writing (or a
+    // result) is the first sign it has started on what it was sent. One
+    // that never sends them (before 2.1.310) can't say about a message it
+    // queues, so those aren't held for it (Gemini's fourth review).
+    if (!this.lifecycle && (msg.type === 'assistant' || msg.type === 'result')) {
+      this.notStarted.clear();
+      return;
+    }
     if (msg.type === 'result') {
       const answered = [msg.user_message_uuid, ...(Array.isArray(msg.user_message_uuids) ? msg.user_message_uuids : [])];
       for (const id of answered) if (typeof id === 'string') this.handedOver(id);
@@ -976,6 +1166,13 @@ class ClaudeSession implements AgentSession {
 
   private handedOver(uuid: string): void {
     this.notStarted.delete(uuid);
+  }
+
+  // Sent, and the CLI hasn't started on them: a mode change reaches the
+  // CLI at once, so it would start on them at the new one
+  // (Session.unstarted). From the first message, before any frame says.
+  unstarted(): string[] {
+    return [...this.notStarted.keys()];
   }
 
   // Whether a message was sent that the agent can't have read: the call
@@ -1172,7 +1369,9 @@ class ClaudeSession implements AgentSession {
     // Not the agent's to read until the CLI says it has started on it. A
     // frame that never comes mustn't keep them for ever.
     this.notStarted.set(uuid, 0);
-    while (this.notStarted.size > 50) this.handedOver(this.notStarted.keys().next().value!);
+    // Far more than a turn is sent, so a restricted one still waiting isn't
+    // pushed out of unstarted() by those after it (Codex's third review).
+    while (this.notStarted.size > PENDING_CAP) this.handedOver(this.notStarted.keys().next().value!);
     this.input.push({
       type: 'user',
       message: { role: 'user', content: content.length === 1 && content[0].type === 'text' ? input.text : (content as never) },
@@ -1230,12 +1429,31 @@ class ClaudeSession implements AgentSession {
     this.askEvery = true;
   }
 
+  private modeChanges: Promise<void> = Promise.resolve();
+
   async setPermissionMode(mode: PermissionMode): Promise<void> {
     if (this.exited) return;
     const n = ++this.modeSwitch;
-    if (mode !== 'full') this.mode = mode;
-    await this.q.setPermissionMode(sdkPermissionMode(mode));
-    if (n === this.modeSwitch) this.mode = mode;
+    if (!this.nativeSandbox || this.sandboxProblem) {
+      if (mode !== 'full') this.mode = mode;
+      await this.q.setPermissionMode(sdkPermissionMode(mode));
+      if (n === this.modeSwitch) this.mode = mode;
+      return;
+    }
+    if (mode !== 'full') { this.mode = mode; this.secretsSandbox = false; }
+    // Flag settings are the SDK's supported live settings layer. Serialize
+    // sandbox changes with mode changes: a late Full ack cannot undo a
+    // subsequent restriction. Hooks fail closed until the CLI acknowledges.
+    const change = this.modeChanges.then(async () => {
+      if (n !== this.modeSwitch) return;
+      await this.q.applyFlagSettings({ sandbox: mode === 'full' ? { enabled: false } : this.sandboxSettings() });
+      if (n !== this.modeSwitch) return;
+      this.secretsSandbox = mode !== 'full';
+      await this.q.setPermissionMode(sdkPermissionMode(mode));
+      if (n === this.modeSwitch) this.mode = mode;
+    });
+    this.modeChanges = change.catch(() => undefined);
+    await change;
   }
 
   async end(opts: { hard?: boolean } = {}): Promise<void> {

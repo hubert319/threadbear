@@ -19,6 +19,8 @@ import { findWorktreePatch, isInside } from './patches.ts';
 import { patchCheckCommand } from './patch-check.ts';
 import { TRUST_ALL } from './patch-trust.ts';
 import { checkoutTop, land, landTargetFromGit, realpath, type LandTarget } from './worktrees.ts';
+import { experimentOn } from './experiments.ts';
+import { findWeaveDriver } from './weave-merge.ts';
 import { landRefusal, pushAfterLanding } from './follow-origin.ts';
 import { gateCacheDir, gh } from './land-gate.ts';
 import { sayRedOnLanding, sendParams, watchRed, type FixThreads } from './red-watch.ts';
@@ -136,6 +138,7 @@ const HELP = `tb: talk to the Threadbear runner
   tb pools [--json]               the pools, their logins and room (* new threads start on it)
   tb actions <threadId> [--json]  the thread's actions, panels and patches (from its folder)
   tb patch-check <file.ts>... [--json]  loads patch files now: each one's load error, or the ids it gives
+  tb untrust-patches <threadId> <patch file>  stops trusting the repo that patch is in: its patches wait in Patches again
   tb highlights <threadId> [--json]  what the thread made, shared and pinned, and the librarian's brief
   tb pr-watch on|off <threadId> <pr url>...  a PR's auto-fix wand, for that thread
   tb pr-watch list [--json]          the PRs whose auto-fix wand is on
@@ -228,6 +231,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   delete: [],
   accounts: ['json'],
   'patch-check': ['json'],
+  'untrust-patches': [],
   pools: ['json'],
   schedule: ['at', 'cron', 'tz', 'title', 'thread', 'cwd', 'account', 'pool', 'model', 'effort', 'ask', 'auto', 'full', 'json'],
   schedules: ['json', 'text', 'title', 'at', 'cron', 'tz', 'cwd', 'account', 'pool', 'model', 'effort', 'ask', 'auto', 'full'],
@@ -330,6 +334,10 @@ async function main(argv: string[]): Promise<number> {
     if (!worker && detachable()) return landInBackground(argv);
     return landCommand(cfg, Boolean(values['dry-run']), worker?.onLocked, typeof values['allow-format'] === 'string' ? values['allow-format'] : undefined, Boolean(values.full));
   }
+  // Checks GitHub first and only connects to the runner when a workflow
+  // actually needs a fix thread started or told, so a busy or restarting
+  // runner never breaks quiet 10-minute polls.
+  if (cmd === 'red-watch') return redWatchCommand(cfg, Boolean(values.quiet));
   // tb runner uses this Mac's keys straight from disk, so the runner never
   // sees them to refuse them (tb-connect.ts).
   if (cmd === 'runner') {
@@ -348,9 +356,8 @@ async function main(argv: string[]): Promise<number> {
     const flags = { ...(typeof values.ssh === 'string' ? { ssh: values.ssh } : {}), ...(typeof values.out === 'string' ? { out: values.out } : {}), ...(typeof values.id === 'string' ? { id: values.id } : {}), json: Boolean(values.json), finish: Boolean(values.finish), replace: Boolean(values.replace), ...(Array.isArray(values.drop) ? { remove: values.drop as string[] } : {}), ...(typeof values.snapshot === 'string' ? { snapshot: values.snapshot } : {}), keysChecked: Boolean(values['keys-checked']), ...(Array.isArray(values['lock-out']) ? { lockOut: values['lock-out'] as string[] } : {}), purge: Boolean(values.purge) };
     // The audit asks this Mac's runner how far each of its threads goes.
     const heads = async () => {
-      const client = await connectTb(cfg);
+      const client = await connectTb(cfg, undefined, { hello: true });
       try {
-        await client.call('hello', { client: 'tb', version: '1' });
         const r = await client.call<{ threads: ThreadSummary[] }>('threads.list', { include: ['inbox', 'snoozed', 'archived'] });
         return r.threads.map((t) => ({ threadId: t.id, lastSeq: t.lastSeq }));
       } finally {
@@ -362,13 +369,12 @@ async function main(argv: string[]): Promise<number> {
   const url = runnerUrl(cfg);
   let client: RunnerClient;
   try {
-    client = await connectTb(cfg, url);
+    client = await connectTb(cfg, url, { hello: true });
   } catch (e) {
     console.error(`Couldn't reach the runner at ${url}: ${(e as Error).message}`);
     return 2;
   }
   try {
-    await client.call('hello', { client: 'tb', version: '1' });
     return await run(client, cmd, args, values);
   } catch (e) {
     console.error((e as Error).message);
@@ -428,6 +434,19 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
     console.error(refused);
     return 1;
   }
+  // Optional semantic merge driver during `tb land` (experiment: weaveMerge).
+  const wantWeave = experimentOn(cfg.home, 'weaveMerge');
+  const weaveBin = wantWeave ? findWeaveDriver({ excludeRoots: [target.path, target.mainCheckout] }) : undefined;
+  const mergeDriver = weaveBin
+    ? {
+        driver: weaveBin,
+        ...(dryRun ? {} : { logPath: path.join(cfg.home, 'weave-merges.jsonl') }),
+        repo: path.basename(target.mainCheckout),
+      }
+    : undefined;
+  if (wantWeave && !weaveBin) {
+    console.log('weaveMerge is on, but weave-driver was not found; using git merge.');
+  }
   // Each red workflow is said once, though the landing asks twice.
   const saidRed = new Set<string>();
   return land(target, {
@@ -451,6 +470,7 @@ async function landCommand(cfg: ReturnType<typeof loadConfig>, dryRun: boolean, 
     // Stopped while it waits, it says it's out of the line, then exits.
     sayWhenStopped: true,
     ...(onLocked ? { onLocked } : {}),
+    ...(mergeDriver ? { mergeDriver } : {}),
   });
 }
 
@@ -469,12 +489,11 @@ function nearestDotGit(dir: string): string | undefined {
 async function threadFromRunner(cfg: ReturnType<typeof loadConfig>, threadId: string): Promise<ThreadSummary | undefined> {
   let client: RunnerClient;
   try {
-    client = await connectTb(cfg);
+    client = await connectTb(cfg, undefined, { hello: true, retryMs: 12_000 });
   } catch {
     return undefined;
   }
   try {
-    await client.call('hello', { client: 'tb', version: '1' });
     const r = await client.call<{ threads: ThreadSummary[] }>('threads.list', { include: ['inbox', 'snoozed', 'archived'] });
     return r.threads.find((t) => t.id === threadId);
   } catch {
@@ -487,9 +506,9 @@ async function threadFromRunner(cfg: ReturnType<typeof loadConfig>, threadId: st
 // The threads tb red-watch starts and tells (red-watch.ts), as `tb new
 // --from GitHub` would start one; it tells one with the runner's note
 // (origin "runner"), as `tb send` would put words in Mike's mouth.
-function fixThreads(client: RunnerClient): FixThreads {
+function fixThreads(getClient: () => Promise<RunnerClient>): FixThreads {
   let all: Promise<ThreadSummary[]> | undefined;
-  const list = () => (all ??= client.call<{ threads: ThreadSummary[] }>('threads.list', { include: ['inbox', 'snoozed', 'archived'] }).then((r) => r.threads));
+  const list = () => (all ??= getClient().then((c) => c.call<{ threads: ThreadSummary[] }>('threads.list', { include: ['inbox', 'snoozed', 'archived'] })).then((r) => r.threads));
   return {
     state: async (id) => {
       const t = (await list()).find((x) => x.id === id);
@@ -498,15 +517,43 @@ function fixThreads(client: RunnerClient): FixThreads {
     findOpen: async ({ why, title, cwd }) =>
       (await list()).find((t) => !t.archivedAt && t.startedBy?.label === 'GitHub' && (t.startedBy.why === why || t.title === title) && [t.cwd, t.worktree?.mainCheckout].some((d) => d !== undefined && sameDir(d, cwd)))?.id,
     start: async ({ text, why, title, cwd }) => {
+      const client = await getClient();
       const startedBy = startedByFlags({ from: 'GitHub', why, icon: 'wrench.and.screwdriver' }, process.env.THREADBEAR_THREAD_ID);
       // Not under the thread that ran tb red-watch, if one did.
       const r = await client.call<{ thread: ThreadSummary }>('threads.create', { text, cwd, title, images: [], detached: true, ...(startedBy ? { startedBy } : {}) });
       return r.thread.id;
     },
     send: async (threadId, text, why) => {
+      const client = await getClient();
       await client.call('threads.send', sendParams(threadId, text, why));
     },
   };
+}
+
+async function redWatchCommand(cfg: ReturnType<typeof loadConfig>, quiet: boolean): Promise<number> {
+  const root = await checkoutTop(process.cwd());
+  if (!root) {
+    console.error('tb red-watch runs in a checkout of the repo whose workflows it watches.');
+    return 1;
+  }
+  const url = runnerUrl(cfg);
+  let opened: Promise<RunnerClient> | undefined;
+  let connectFailed = false;
+  const getClient = () =>
+    (opened ??= connectTb(cfg, url, { hello: true }).catch((e) => {
+      connectFailed = true;
+      throw new Error(`Couldn't reach the runner at ${url}: ${(e as Error).message}`);
+    }));
+  try {
+    const did = await watchRed(root, { gh, threads: fixThreads(getClient) });
+    if (!quiet) for (const line of did) console.log(line);
+    return 0;
+  } catch (e) {
+    console.error((e as Error).message);
+    return connectFailed ? 2 : 1;
+  } finally {
+    await opened?.then((c) => c.close(), () => {});
+  }
 }
 
 async function run(client: RunnerClient, cmd: string, args: string[], f: Flags): Promise<number> {
@@ -602,6 +649,13 @@ async function run(client: RunnerClient, cmd: string, args: string[], f: Flags):
       console.log(`moved to ${r.thread.cwd} (from the next message)`);
       return 0;
     }
+    case 'untrust-patches': {
+      if (!args[1]) throw new Error('usage: tb untrust-patches <threadId> <patch file>');
+      const id = await resolveId(client, args[0]);
+      const r = await client.call<{ untrusted: boolean }>('patches.untrust', { threadId: id, file: path.resolve(args[1]) });
+      console.log(r.untrusted ? `stopped trusting the repo ${args[1]} is in: its patches wait in Patches again` : `${args[1]}'s repo wasn't trusted (or is always trusted)`);
+      return 0;
+    }
     case 'delete': {
       const id = notSelf(await resolveId(client, args[0]), "A thread can't delete itself. Ask the user to.");
       await client.call('threads.delete', { threadId: id });
@@ -615,13 +669,6 @@ async function run(client: RunnerClient, cmd: string, args: string[], f: Flags):
       const until = word === 'restart' || word === 'release' ? word : parseWhen(args[1] ?? '1h');
       const r = await client.call<{ thread: ThreadSummary }>('threads.update', { threadId: id, snoozedUntil: until, ...(process.env.THREADBEAR_THREAD_ID ? { byAgent: true } : {}) });
       console.log(`snoozed until ${r.thread.snoozedUntilRelease ? 'a new release' : r.thread.snoozedUntilRestart ? 'the runner restarts' : r.thread.snoozedUntil}`);
-      return 0;
-    }
-    case 'red-watch': {
-      const root = await checkoutTop(process.cwd());
-      if (!root) throw new Error('tb red-watch runs in a checkout of the repo whose workflows it watches.');
-      const did = await watchRed(root, { gh, threads: fixThreads(client) });
-      if (!f.quiet) for (const line of did) console.log(line);
       return 0;
     }
     case 'archive':
@@ -967,6 +1014,7 @@ function printSettings(s: Settings): void {
   console.log(`One reply        ${s.oneReply ? 'on' : 'off'}`);
   console.log(`Lab review       ${s.labReview === false ? 'off' : 'on'}`);
   if (s.keepAwake !== undefined) console.log(`Keep Mac awake   ${s.keepAwake ? 'on' : 'off'}`);
+  if (s.quietInbox !== undefined) console.log(`Quiet inbox      ${s.quietInbox ? 'on' : 'off'}`);
   if (s.fullSync !== undefined) console.log(`Full sync        ${s.fullSync ? 'on' : 'off'}`);
   printModels(s);
 }

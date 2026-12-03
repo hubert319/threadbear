@@ -19,9 +19,10 @@
 //
 //   The runner imports the file (Node runs TypeScript as it is) and reads
 //   that object; a file that can't be loaded is listed with its error and
-//   gives nothing. A project's file is only imported once it's trusted
-//   (patch-trust.ts): until then it's listed as `untrusted` and gives
-//   nothing, so opening a thread in someone else's repo runs none of it.
+//   gives nothing. A project's file is only imported once its repo is
+//   trusted (patch-trust.ts): until then it's listed as `untrusted` and
+//   gives nothing, so opening a thread in someone else's repo runs none of
+//   it.
 //
 // Patches are found by walking up from the thread's folder to the home
 // folder, so a thread started in a package of a monorepo still gets the
@@ -59,8 +60,10 @@ import { LIMITS } from './protocol.ts';
 import { imageRefFor } from './media.ts';
 import { FolderCache } from './folder-cache.ts';
 import { hasLineBreak, stripEnvComment } from './linear-text.ts';
-import { actionCommandProblem, automaticCommand, liveCommandProblem, TRUST_ALL, worktreeOf, type PatchGate } from './patch-trust.ts';
-import { verifiedUrl } from './verified-imports.ts';
+import { automaticCommand, liveCommandProblem, patchFolderOf, TRUST_ALL, worktreeOf, type PatchGate } from './patch-trust.ts';
+import { repoTop } from './module-scan.ts';
+import { patchUrl } from './patch-imports.ts';
+import { sealStartupEnv } from './startup-env.ts';
 import { inBackground } from './background.ts';
 import { CUT_LOOKAHEAD, safeEnd, safeEndOfPartial } from './safe-cut.ts';
 import { groupAlive, killGroup } from './proc.ts';
@@ -399,7 +402,9 @@ export type ChildLoad = {
   source: 'home' | 'project';
   file: string;
   mtimeMs: number;
-  verified?: { hash: string; root: string; code: Map<string, Buffer>; edges: Map<string, Map<string, string>> };
+  // A trusted repo's patch: its `.threadbear` folder (real path) and
+  // version, which its imports are held to (patch-imports.ts).
+  guarded?: { dir: string; hash: string };
 };
 
 // The reply comes on a channel of its own (fd 3), one line of JSON, so
@@ -414,9 +419,7 @@ async function loadInChild(p: ChildLoad): Promise<LoadedPatch> {
     source: p.source,
     file: p.file,
     mtimeMs: p.mtimeMs,
-    ...(p.verified
-      ? { verified: { hash: p.verified.hash, root: p.verified.root, code: [...p.verified.code].map(([f, b]) => [f, b.toString('base64')]), edges: [...p.verified.edges].map(([f, m]) => [f, [...m]]) } }
-      : {}),
+    ...(p.guarded ? { guarded: p.guarded } : {}),
   });
   const child = spawn(process.execPath, [CHILD], { cwd: path.dirname(p.file), detached: true, stdio: ['pipe', 'ignore', 'ignore', 'pipe'] });
   const reply = child.stdio[3] as NodeJS.ReadableStream & { destroy(): void };
@@ -466,13 +469,22 @@ async function loadInChild(p: ChildLoad): Promise<LoadedPatch> {
  * which box mode never runs (patch-child.ts). Read in the process that
  * imported it, where the functions were kept aside.
  */
-export function staticPatch(loaded: LoadedPatch): LoadedPatch {
+export function staticPatch(loaded: LoadedPatch): LoadedPatch & { keptActionIndices?: number[] } {
   const file = loaded.info.file ?? '';
   const live = (x: { id: string; patch: string }) => liveFunctions.has(listKey(file, x.id.slice(x.patch.length)));
+  const keptActionIndices: number[] = [];
+  const actions: Action[] = [];
+  loaded.actions.forEach((a, i) => {
+    if (!live(a)) {
+      keptActionIndices.push(i);
+      actions.push(a);
+    }
+  });
   return {
     ...loaded,
-    actions: loaded.actions.filter((a) => !live(a)),
+    actions,
     panels: loaded.panels.filter((x) => x.kind !== 'list' && !live(x)),
+    keptActionIndices,
   };
 }
 
@@ -480,11 +492,24 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
   const id = path.basename(file, path.extname(file));
   const mtimeMs = dirs.mtimeMs(file);
   if (mtimeMs === undefined) return { info: { id, source, file, error: `can't read ${file}` }, panels: [], actions: [], hooks: [] };
-  // Before the cache: a file imported once and then changed by a pull is
-  // asked about again, whatever's cached for it.
+  // Before the cache: a file imported once whose repo isn't trusted now
+  // (or whose folder waits again) gives nothing, whatever's cached for it.
   let files: string[] | undefined;
   let blocked: Record<string, string> | undefined;
-  let verified: { hash: string; root: string; code: Map<string, Buffer>; edges: Map<string, Map<string, string>> } | undefined;
+  let guarded: { dir: string; hash: string } | undefined;
+  // Home's patches load as they are, unless their folder waits for you
+  // (patch-trust.ts, checkAlways).
+  if (source === 'home') {
+    let verdict;
+    try {
+      verdict = gate.checkHome?.(file);
+    } catch (e) {
+      return { info: { id, source, file, error: firstLine(e) }, panels: [], actions: [], hooks: [] };
+    }
+    if (verdict && !verdict.trusted && verdict.reason === 'unchecked') return { info: { id, source, file, error: `Not run: ${verdict.problem}` }, panels: [], actions: [], hooks: [] };
+    if (verdict && !verdict.trusted) return { info: { id, source, file, untrusted: verdict.reason, hash: verdict.hash, ...(verdict.changes ? { changes: verdict.changes } : {}) }, panels: [], actions: [], hooks: [] };
+    if (verdict?.trusted && verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version };
+  }
   if (source === 'project') {
     let verdict;
     try {
@@ -496,24 +521,30 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     // version of it to say yes to (patch-trust.ts).
     if (!verdict.trusted && verdict.reason === 'unchecked') return { info: { id, source, file, error: `Not run: ${verdict.problem}` }, panels: [], actions: [], hooks: [] };
     if (!verdict.trusted) return { info: { id, source, file, untrusted: verdict.reason, hash: verdict.hash, ...(verdict.helpers ? { helpers: verdict.helpers } : {}), ...(verdict.changes ? { changes: verdict.changes } : {}) }, panels: [], actions: [], hooks: [] };
-    files = verdict.files;
+    files = verdict.files ? [...verdict.files] : undefined;
     blocked = verdict.blocked;
-    if (verdict.hash && verdict.root && verdict.code && verdict.edges) verified = { hash: verdict.hash, root: verdict.root, code: verdict.code, edges: verdict.edges };
-    // Trusted by hash, it's imported from the bytes that hash was made
-    // from (verified-imports.ts); one without them can't be.
-    else if (files) return { info: { id, source, file, error: "Not run: patch trust didn't keep the code it checked." }, panels: [], actions: [], hooks: [] };
+    if (verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version };
+    if (verdict.hash) {
+      // Its imports held to its `.threadbear` folder (patch-imports.ts).
+      const placed = patchFolderOf(file);
+      if ('problem' in placed) return { info: { id, source, file, error: `Not run: ${placed.problem}` }, panels: [], actions: [], hooks: [] };
+      guarded = { dir: placed.dir, hash: verdict.hash };
+    } else if (files) return { info: { id, source, file, error: "Not run: patch trust didn't say which version it checked." }, panels: [], actions: [], hooks: [] };
   }
-  const key = verified ? `v:${verified.hash}` : `m:${mtimeMs}`;
+  const key = guarded ? `t:${guarded.hash}` : `m:${mtimeMs}`;
   const hit = cache.get(file);
   if (!files) liveBindings.delete(file);
-  if (hit && hit.key === key) return files ? bindAutomatic(hit.loaded, file, files, blocked, verified?.hash) : hit.loaded;
+  if (hit && hit.key === key) return files ? bindAutomatic(hit.loaded, file, files, blocked, guarded?.hash) : hit.loaded;
   let loaded: LoadedPatch;
   try {
     // The query makes Node load the file again after an edit: a module URL
     // is loaded once per process.
-    if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(verified ? { verified } : {}) });
+    if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(guarded ? { guarded } : {}) });
     else {
-      const url = verified ? verifiedUrl(verified.root, verified.hash, verified.code, verified.edges) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
+      const url = guarded ? patchUrl(file, guarded.dir, guarded.hash) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
+      // What automatic commands start from is the environment as it was
+      // before any patch's code ran here (startup-env.ts).
+      sealStartupEnv();
       const mod = (await import(url)) as { default?: unknown };
       loaded = readPatchModule(id, source, file, mod.default);
     }
@@ -521,7 +552,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     loaded = { info: { id, source, file, error: firstLine(e) }, panels: [], actions: [], hooks: [] };
   }
   cache.set(file, { key, loaded });
-  return files ? bindAutomatic(loaded, file, files, blocked, verified?.hash) : loaded;
+  return files ? bindAutomatic(loaded, file, files, blocked, guarded?.hash) : loaded;
 }
 
 // The patch version each bound automatic command (a hook's `exec`, a
@@ -533,7 +564,7 @@ export function automaticTrust(run: string): { file: string; hash: string } | un
   return boundBy.get(run);
 }
 
-// What a trusted-by-hash patch's live functions' `sh` commands are held to
+// What a trusted repo's patch's live functions' `sh` commands are held to
 // (liveCommandProblem), by patch file: the folder holding `.threadbear/`
 // (where its commands were followed from for the hash, and where they
 // run, except a tool patch's, which runs in the folder it applies in),
@@ -543,48 +574,15 @@ export function automaticTrust(run: string): { file: string; hash: string } | un
 type LiveBinding = { folder: string; files: string[]; blocked?: Record<string, string>; hash: string; tool: boolean };
 const liveBindings = new Map<string, LiveBinding>();
 
-// The patch version a trusted-by-hash patch's command action was approved
-// by. On the action itself, as an action outlives its patch's next look (a
-// thread's patch set is cached), and that look can drop what's kept by file.
-// A symbol, as this is the runner's and not the protocol's: copying an
-// action keeps it (`{...a}`), and JSON leaves it out. runAction refuses a
-// project patch's command without one (actionRunProblem).
-const ACTION_TRUST = Symbol('actionTrust');
-type BoundAction = Action & { [ACTION_TRUST]?: { file: string; hash: string } };
-
-// Why an action of a trusted-by-hash patch mustn't run now, or undefined
-// when it may: what the hash covered may have changed since the patch was
-// last looked at, and an action runs from the folder, not from the bytes
-// that were hashed, so the patch is hashed afresh as the action starts, as
-// for a hook (Daybreak, 7 Nov). `loadsUnhashed`: whether this patch runs
-// whatever it holds (home's, Threadbear's own), which has no hash to check.
-export function actionRunProblem(action: Action, info: PatchInfo | undefined, verify: (file: string, hash: string) => boolean, loadsUnhashed: (patchesDir: string) => boolean): string | undefined {
-  if (action.kind !== 'command') return undefined;
-  const by = (action as BoundAction)[ACTION_TRUST];
-  if (!by) {
-    const open = !info?.file || info.source !== 'project' || loadsUnhashed(path.dirname(info.file));
-    return open ? undefined : "patch trust has no version of its patch to check it against.";
-  }
-  const bound = liveBindings.get(by.file);
-  if (!bound || bound.hash !== by.hash || !verify(by.file, by.hash)) return 'its patch, or a file it runs, changed since it was trusted.';
-  // A tool patch runs in the folder it applies in, and is checked from both,
-  // as a live command is (liveSh).
-  const command = action.command ?? '';
-  for (const dir of new Set([action.folder ?? bound.folder, bound.folder])) {
-    const problem = actionCommandProblem(command, dir, bound.files, bound.blocked);
-    if (problem) return problem;
-  }
-  return undefined;
-}
-
-// A trusted-by-hash patch's commands that run by themselves (its hooks and
+// A trusted repo's patch's commands that run by themselves (its hooks and
 // worktree setup and teardown) as they'll run: each must be one hashed
 // script and plain words (automaticCommand), or the whole patch is refused
-// with why, as a patch whose code can't all be checked is. A copy, as
-// `loaded` is cached.
-// Actions aren't held to it, as one runs only when it's pressed, but what
-// each runs must be followable and hashed (actionCommandProblem), checked
-// again when it's pressed (actionRunProblem).
+// with why, as a patch whose code can't all be checked is. Those scripts
+// are outside `.threadbear/`, where an agent that asks first may write, so
+// they're held to the bytes you approved, checked again just before each
+// runs (automaticTrust, PatchTrustStore.verify). A copy, as `loaded` is
+// cached. Actions aren't held to it: one runs only when you press it, as
+// you, as written (runner/patches.ts, runAction).
 function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], blocked?: Record<string, string>, hash?: string): LoadedPatch {
   liveBindings.delete(file);
   if (loaded.info.error) return loaded;
@@ -593,33 +591,28 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     return run;
   };
   const folder = path.dirname(path.dirname(path.dirname(file)));
-  // Without a hash there's nothing to check a command against, so a live
-  // function's sh refuses everything (liveSh).
-  liveBindings.set(file, { folder: realPathSync(folder), files: [file, realPathSync(file), ...files], ...(blocked ? { blocked } : {}), hash: hash ?? '', tool: loaded.appliesTo !== undefined });
   const refuse = (what: string, problem: string): LoadedPatch => ({ info: { ...loaded.info, error: `Not run: its ${what} ${problem}` }, panels: [], actions: [], hooks: [] });
-  // Windows, for now (platform.ts, clicksOnly): nothing of a patch trusted
-  // by its hash runs by itself. Its hooks, setup and teardown go, not just
-  // their bound form: one without it runs as written (runner/patches.ts).
+  // Windows, for now (platform.ts, clicksOnly): nothing of a trusted repo's
+  // patch runs by itself. Its hooks, setup and teardown go, not just their
+  // bound form: one without it runs as written (runner/patches.ts).
   const quiet = Boolean(hash) && clicksOnly();
   const skipped = quiet && (loaded.hooks.length > 0 || Boolean(loaded.worktree?.setup || loaded.worktree?.teardown));
   const hooks: Hook[] = [];
   for (const hook of quiet ? [] : loaded.hooks) {
     const bound = automaticCommand(hook.command, folder, files, blocked);
     if ('problem' in bound) return refuse(`hook "${hook.title}"`, bound.problem);
-    hooks.push({ ...hook, exec: note(bound.run) });
+    const boundHook: Hook = { ...hook, exec: note(bound.run) };
+    if (Object.hasOwn(hook, 'folder') && typeof hook.folder === 'string') setOwnData(boundHook, 'folder', hook.folder);
+    hooks.push(boundHook);
   }
-  // Actions run from the folder holding .threadbear/, where their commands
-  // were followed for the hash from. One whose command reaches a file the
-  // hash didn't cover (it's worked out in code), or that can't be followed
-  // all the way, can't be vouched for, so it refuses the patch as a hook does.
-  const actions: BoundAction[] = [];
-  for (const action of loaded.actions) {
-    if (action.kind === 'command' && action.command) {
-      const problem = actionCommandProblem(action.command, folder, [file, realPathSync(file), ...files], blocked);
-      if (problem) return refuse(`action "${action.title}"`, problem);
-      actions.push({ ...action, folder: action.folder ?? realPathSync(folder), ...(hash ? { [ACTION_TRUST]: { file, hash } } : {}) });
-    } else actions.push(action);
-  }
+  // Actions run from the folder holding .threadbear/, unless a project's
+  // folder or a tool's says otherwise.
+  const actions = loaded.actions.map((action) => {
+    if (action.kind !== 'command' || (Object.hasOwn(action, 'folder') && typeof action.folder === 'string')) return action;
+    const out = { ...action };
+    setOwnData(out, 'folder', realPathSync(folder));
+    return out;
+  });
   let worktree = loaded.worktree;
   if (quiet && worktree) {
     // `heldSetup`, so a new worktree's thread is told its setup didn't run.
@@ -637,7 +630,35 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     if ('problem' in bound) return refuse('worktree teardown', bound.problem);
     worktree = { ...worktree, teardownRun: note(bound.run) };
   }
+  // Without a hash there's nothing to check a command against, so a live
+  // function's sh refuses everything (liveSh).
+  liveBindings.set(file, {
+    folder: realPathSync(folder),
+    files: [file, realPathSync(file), ...files],
+    ...(blocked ? { blocked } : {}),
+    hash: hash ?? '',
+    tool: loaded.appliesTo !== undefined,
+  });
   return { ...loaded, ...(skipped ? { info: { ...loaded.info, liveError: CLICKS_ONLY_NOTE } } : {}), actions, hooks, ...(worktree ? { worktree } : {}) };
+}
+
+// Whether `key` is defined as an accessor (getter/setter) on `obj` or ANY
+// object in its prototype chain, including `Object.prototype` (verify-fix R3).
+function hasAccessor(obj: object, key: string): boolean {
+  let cur: object | null = obj;
+  while (cur) {
+    const desc = Object.getOwnPropertyDescriptor(cur, key);
+    if (desc) return Boolean(desc.get || desc.set);
+    cur = Object.getPrototypeOf(cur) as object | null;
+  }
+  return false;
+}
+
+// Defines `key` as an own enumerable data property so an inherited
+// `Object.prototype` setter/getter (e.g. `Object.prototype.command`) is never
+// invoked instead of storing the exact verified value.
+function setOwnData<T extends object, K extends keyof T>(obj: T, key: K, value: T[K]): void {
+  Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
 }
 
 // Turns a patch module's default export into actions and panels, with ids
@@ -648,6 +669,9 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
   const problem = (text: string): LoadedPatch => ({ info: { ...info, error: text }, panels: [], actions: [], hooks: [] });
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return problem('The default export should be an object with actions and/or panels.');
+  }
+  for (const key of ['actions', 'hooks', 'worktree'] as const) {
+    if (hasAccessor(value, key)) return problem(`${key} cannot be a getter.`);
   }
   const v = value as { actions?: unknown; panels?: unknown; hooks?: unknown; worktree?: unknown; appliesTo?: unknown; icon?: unknown };
   // The patch's own icon goes on each of its chips, so a row of chips from
@@ -686,15 +710,17 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
     if (!w || typeof w !== 'object' || Array.isArray(w)) return problem('worktree should be an object with setup and/or check.');
     worktree = {};
     for (const key of ['setup', 'check', 'teardown'] as const) {
-      if (w[key] === undefined) continue;
-      if (typeof w[key] !== 'string' || !w[key].trim()) return problem(`worktree.${key} should be a command.`);
-      worktree[key] = w[key];
+      if (hasAccessor(w, key)) return problem(`worktree.${key} cannot be a getter.`);
+      const raw = Object.hasOwn(w, key) ? w[key] : undefined;
+      if (raw === undefined) continue;
+      if (typeof raw !== 'string' || !raw.trim()) return problem(`worktree.${key} should be a command.`);
+      setOwnData(worktree, key, raw);
     }
     if (w.keep !== undefined) {
       const keep = w.keep;
       const relative = (p: unknown) => typeof p === 'string' && p.trim() !== '' && !path.isAbsolute(p) && !p.split('/').includes('..');
       if (!Array.isArray(keep) || !keep.length || !keep.every(relative)) {
-        return problem('worktree.keep should be a list of folders inside the repo, like "app/.build".');
+        return problem('worktree.keep should be a list of folders inside the repo, like "desktop/target".');
       }
       worktree.keep = keep as string[];
     }
@@ -706,8 +732,12 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
     if (!Array.isArray(v.actions)) return problem('actions should be an array.');
     for (const [i, raw] of v.actions.entries()) {
       const a = raw as { title?: unknown; run?: unknown; prompt?: unknown; url?: unknown; note?: unknown; icon?: unknown; when?: unknown; badge?: unknown; label?: unknown };
-      if (!a || typeof a !== 'object' || typeof a.title !== 'string' || !a.title.trim()) return problem(`actions[${i}] needs a title.`);
-      const run = typeof a.run === 'string' && a.run.trim() ? a.run : undefined;
+      if (!a || typeof a !== 'object') return problem(`actions[${i}] needs a title.`);
+      if (hasAccessor(a, 'run') || hasAccessor(a, 'title')) return problem(`actions[${i}] cannot use a getter.`);
+      // Read `run` before other fields so no side-effecting property can alter it.
+      const rawRun = Object.hasOwn(a, 'run') ? a.run : undefined;
+      if (typeof a.title !== 'string' || !a.title.trim()) return problem(`actions[${i}] needs a title.`);
+      const run = typeof rawRun === 'string' && rawRun.trim() ? rawRun : undefined;
       const prompt = typeof a.prompt === 'string' && a.prompt.trim() ? a.prompt : undefined;
       const url = a.url === undefined ? undefined : webPage(a.url);
       if (url === null) return problem(`actions[${i}] ("${a.title}") has a url that isn't an http or https page.`);
@@ -715,9 +745,9 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
       if (!given) return problem(`actions[${i}] ("${a.title}") needs run (a command), prompt (a message) or url (a page to open).`);
       if (given > 1) return problem(`actions[${i}] ("${a.title}") should have one of run, prompt or url, not more.`);
       const action: Action = { id: `${id}.${slug(a.title)}`, title: a.title.trim(), kind: run ? 'command' : prompt ? 'prompt' : 'url', patch: id };
-      if (run) action.command = run;
-      if (prompt) action.prompt = prompt;
-      if (url) action.url = url;
+      if (run) setOwnData(action, 'command', run);
+      if (prompt) setOwnData(action, 'prompt', prompt);
+      if (url) setOwnData(action, 'url', url);
       if (typeof a.note === 'string' && a.note.trim()) action.note = a.note.trim();
       const own = readIcon(a.icon, file);
       if (typeof own === 'string') return problem(`actions[${i}] ("${a.title}"): icon ${own}`);
@@ -764,12 +794,15 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
       const h = raw as { title?: unknown; on?: unknown; run?: unknown; edited?: unknown; tell?: unknown; note?: unknown };
       if (!h || typeof h !== 'object' || typeof h.title !== 'string' || !h.title.trim()) return problem(`hooks[${i}] needs a title.`);
       if (h.on !== 'turn.end') return problem(`hooks[${i}] ("${h.title}") needs on: "turn.end" (the one trigger so far).`);
-      if (typeof h.run !== 'string' || !h.run.trim()) return problem(`hooks[${i}] ("${h.title}") needs run (a command).`);
+      if (hasAccessor(h, 'run')) return problem(`hooks[${i}] ("${h.title}") cannot use a getter for run.`);
+      const rawRun = Object.hasOwn(h, 'run') ? h.run : undefined;
+      if (typeof rawRun !== 'string' || !rawRun.trim()) return problem(`hooks[${i}] ("${h.title}") needs run (a command).`);
       if (h.tell !== undefined && h.tell !== 'failures' && h.tell !== 'always' && h.tell !== 'never') {
         return problem(`hooks[${i}] ("${h.title}") has tell "${String(h.tell)}"; it's "failures" (the default), "always" or "never".`);
       }
       if (h.edited !== undefined && (typeof h.edited !== 'string' || !h.edited.trim())) return problem(`hooks[${i}] ("${h.title}") has an edited that isn't a glob.`);
-      const hook: Hook = { id: `${id}.${slug(h.title)}`, title: h.title.trim(), on: 'turn.end', command: h.run, tell: (h.tell as Hook['tell']) ?? 'failures', patch: id };
+      const hook: Hook = { id: `${id}.${slug(h.title)}`, title: h.title.trim(), on: 'turn.end', command: rawRun, tell: (h.tell as Hook['tell']) ?? 'failures', patch: id };
+      setOwnData(hook, 'command', rawRun);
       if (typeof h.edited === 'string') hook.edited = h.edited.trim();
       if (typeof h.note === 'string' && h.note.trim()) hook.note = h.note.trim();
       hooks.push(hook);
@@ -863,8 +896,9 @@ export function worktreePatchFiles(cwd: string, home: string = os.homedir(), dir
 // paths (relative to the thread's folder) matches its glob. A hook from a
 // project folder only sees edits inside that folder, and needs one.
 export function hookApplies(hook: Hook, editedPaths: Iterable<string>, cwd: string): boolean {
-  if (!hook.edited && !hook.folder) return true;
-  const base = hook.folder ?? cwd;
+  const hookFolder = Object.hasOwn(hook, 'folder') && typeof hook.folder === 'string' ? hook.folder : undefined;
+  if (!hook.edited && !hookFolder) return true;
+  const base = hookFolder ?? cwd;
   for (const p of editedPaths) {
     const rel = path.relative(base, path.resolve(cwd, p));
     if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
@@ -921,7 +955,7 @@ export function projectPanels(cwd: string, home: string = os.homedir(), projectF
 // `convex dev` writes) wins over `.env`.
 function convexPanel(dir: string, dirs: FolderCache): Panel {
   const deployment = readEnvValue(dir, 'CONVEX_DEPLOYMENT', dirs);
-  const { url, note } = convexDashboardUrl(deployment);
+  const { url, note } = convexSelfHostedDashboard(readEnvValue(dir, 'CONVEX_SELF_HOSTED_URL', dirs)) ?? convexDashboardUrl(deployment);
   const panel: Panel = { id: 'convex.dashboard', title: 'Convex', kind: 'url', url, icon: 'cylinder.split.1x2', patch: 'convex' };
   if (note) panel.note = note;
   const embed = convexEmbed(deployment, readEnvWhere(dir, (name) => /(^|_)CONVEX_URL$/.test(name), dirs));
@@ -990,6 +1024,23 @@ export function convexDashboardUrl(deployment: string | undefined): { url: strin
   if (!name) return { url: CONVEX_DASHBOARD };
   if (type === 'anonymous') return { url: CONVEX_LOCAL_DASHBOARD, note: `${name}, local; the dashboard is up while convex dev runs` };
   return { url: `${CONVEX_DASHBOARD}/d/${encodeURIComponent(name)}`, note: type ? `${name} (${type})` : name };
+}
+
+// A self-hosted backend's own dashboard, which dashboard.convex.dev can't
+// show. It sits beside the API on its companion port: 6791 beside 3210 in
+// Convex's self-hosting setup, 16791 beside 13210 in Threadbear's
+// (docs/self-hosting.md). Another port: no dashboard known.
+export function convexSelfHostedDashboard(backend: string | undefined): { url: string; note: string } | undefined {
+  let u: URL;
+  try {
+    u = new URL(backend ?? '');
+  } catch {
+    return undefined;
+  }
+  const port = ({ '3210': '6791', '13210': '16791' } as Record<string, string>)[u.port];
+  if (!port || (u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) return undefined;
+  u.port = port;
+  return { url: u.origin, note: `self-hosted, ${u.hostname}` };
 }
 
 // A folder with its functions in convex/ and a package.json or convex.json
@@ -1081,12 +1132,18 @@ export type PanelRender = { image?: ImageRef; items?: PanelItem[]; note?: string
 // What list panels and live state run their functions' commands with.
 // `verify` hashes a trusted-by-hash patch afresh (PatchTrust.verify): its
 // sh commands run only while it's still the version that was trusted.
+export type LiveRunOptions = { sanitizePath?: boolean; top?: string };
+
 export type LiveContext = {
   cwd: string;
   threadId: string;
   thread?: PatchThread;
-  run: (command: string, cwd: string) => Promise<CommandOutcome>;
+  run: (command: string, cwd: string, opts?: LiveRunOptions) => Promise<CommandOutcome>;
   verify?: (file: string, hash: string) => boolean;
+  // Why a command can't run for a script it runs outside the repo it runs
+  // in (PatchTrust.outsideProblem), for any patch's; `all`, for one
+  // trusted whatever it holds, for the repo's own scripts too.
+  outside?: (command: string, dir: string, all?: boolean) => string | undefined;
   timeoutMs?: number;
 };
 
@@ -1126,7 +1183,19 @@ function liveSh(file: string | undefined, cwd: string, ctx: LiveContext): LiveSh
   const close = () => {
     closed = true;
   };
-  if (!bound) return { dir: cwd, key: cwd, run: (command) => ctx.run(command, cwd), close };
+  if (!bound) {
+    return {
+      dir: cwd,
+      key: cwd,
+      close,
+      run: async (command) => {
+        if (!file || !ctx.outside) return ctx.run(command, cwd);
+        const why = ctx.outside(command, cwd, true);
+        // With the PATH the check followed, not a login shell's.
+        return why ? refuse(why) : ctx.run(command, cwd, { sanitizePath: true, top: repoTop(realPathSync(cwd)) });
+      },
+    };
+  }
   const dir = bound.tool ? cwd : bound.folder;
   return {
     dir,
@@ -1141,7 +1210,9 @@ function liveSh(file: string | undefined, cwd: string, ctx: LiveContext): LiveSh
       // path to a script of the tool's that the hash didn't cover is refused.
       const problem = liveCommandProblem(command, dir, bound.files, bound.blocked) ?? (bound.tool ? liveCommandProblem(command, bound.folder, bound.files, bound.blocked) : undefined);
       if (problem) return refuse(problem);
-      return ctx.run(command, dir);
+      const why = ctx.outside?.(command, dir);
+      if (why) return refuse(why);
+      return ctx.run(command, dir, { sanitizePath: true, top: repoTop(bound.folder) });
     },
   };
 }

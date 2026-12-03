@@ -123,6 +123,20 @@ class ModelPickerTest {
         return Fixture(pools, accounts, defaults)
     }
 
+    @Test fun pickerRowsHaveOneRowPerId() {
+        // R19 (2 Dec): rows were one per full model only, and the sheet keys
+        // them by id, so two choices sharing an id crashed it.
+        val choices = listOf(
+            PhoneModelChoice("opus", "Opus", model = "claude-opus-4-6"),
+            PhoneModelChoice("opus", "Opus (older)", model = "claude-opus-4-5"),
+            PhoneModelChoice("sonnet", "Sonnet"),
+        )
+        for (query in listOf("", "o")) {
+            val ids = ModelPicker.pickerRows(choices, defaultId = "opus", selected = null, query = query, provider = "claude").map { it.id }
+            assertEquals(ids.distinct(), ids, "query \"$query\"")
+        }
+    }
+
     @Test fun pickerRowsSplitsClaudeOlderAndFlattensOnSearch() {
         val now = utc(2026, 11, 11, 9)
         val (_, accounts, _) = fixture(now)
@@ -266,5 +280,38 @@ class ModelPickerTest {
         val onHaiku = ctx.applyingOptimistic(haikuChange, base, now)
         assertEquals("haiku", onHaiku.model)
         assertNull(onHaiku.effort)
+    }
+
+    @Test
+    fun starredModelsFilterByPoolAndResolveInitialTab() {
+        val f = fixture(utc(2026, 11, 29, 10))
+        var starred = emptyList<String>()
+        starred = ModelPicker.toggleStarred(starred, "codex", "gpt-6-astra")
+        starred = ModelPicker.toggleStarred(starred, "claude", "opus")
+        assertTrue(ModelPicker.isStarred(starred, "claude", "opus"))
+        assertTrue(ModelPicker.isStarred(starred, "", "opus"))
+
+        val ctx = ModelPickerContext(
+            pools = f.pools,
+            accounts = f.accounts,
+            defaults = f.defaults,
+            accountId = "claude-main",
+            provider = "claude",
+            poolId = "main",
+            model = "opus",
+            effort = "high",
+            isNew = false,
+        )
+        val inMain = ctx.starredRows("main", starred)
+        assertEquals(listOf("codex:gpt-6-astra", "claude:opus"), inMain.map { it.key })
+        assertTrue(inMain[1].row.isSelected)
+        assertEquals(ModelPicker.STARRED_PROVIDER, ctx.resolvePickerProvider("main", null, starred))
+
+        val inWork = ctx.starredRows("work", starred)
+        assertEquals(listOf("claude:opus"), inWork.map { it.key })
+
+        val onSonnet = ctx.copy(model = "sonnet")
+        assertEquals("claude", onSonnet.resolvePickerProvider("main", null, starred))
+        assertEquals(ModelPicker.STARRED_PROVIDER, onSonnet.resolvePickerProvider("main", ModelPicker.STARRED_PROVIDER, emptyList()))
     }
 }

@@ -635,6 +635,12 @@ fn step(
                 serde_json::to_string(&menus).unwrap_or_default()
             )))
         }
+        // Each dialog up in this window, by what's in it (`dialogs_up`), for
+        // one opened from a menu rather than by a click that reports it.
+        "dialogs" => {
+            window.render_frame(cx);
+            Ok(json!(dialogs_up(window)))
+        }
         "status" => Ok(json!("ok")),
         // Finish setting up (setup_panel.rs), as the Swift command.
         "setup" => Ok(json!(app.update(cx, |t, cx| t.setup_command(cmd, cx)))),
@@ -644,6 +650,10 @@ fn step(
         "den" => {
             if let Some(lines) = crate::about_window::dump(cx) {
                 return Ok(json!(format!("ok {}", lines.join(" | "))));
+            }
+            // `"peek": true` only checks whether About is open without opening it.
+            if cmd["peek"].as_bool() == Some(true) {
+                return Ok(json!("ok closed"));
             }
             app.update(cx, |t, cx| t.run_menu_item("About Threadbear", window, cx))?;
             Ok(json!("ok opening"))
@@ -2045,9 +2055,11 @@ fn shell_step(
                     .read(cx)
                     .open_thread()
                     .and_then(|t| app.read(cx).refusal_target(t, cx));
-                if let Some((account, _)) = target {
+                if let Some(target) = target {
                     let thread = app.read(cx).selected.clone().unwrap_or_default();
-                    app.update(cx, |t, cx| t.continue_refusal(thread, account, cx));
+                    app.update(cx, |t, cx| {
+                        t.continue_refusal(thread, target.account_id, target.model_id, cx)
+                    });
                 }
             }
             Ok(json!(app.read(cx).refusal_status(cx)))

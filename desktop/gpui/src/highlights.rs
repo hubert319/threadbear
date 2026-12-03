@@ -570,6 +570,7 @@ impl SidePane {
                 if let Some(thread) = this.thread(cx) {
                     this.refresh_highlights(thread.id, Duration::ZERO, cx);
                 }
+                this.page_data_reconnected(cx);
                 // Files opened while the runner was away: read now, or when
                 // their thread is next shown (reread_file puts that off).
                 let waiting: Vec<String> = this
@@ -1617,6 +1618,17 @@ pub(crate) fn with_scroll_bar(
 
 /// A control's tooltip and the label scripts find it by, as Swift's `.tip`:
 /// a button to VoiceOver. Anything else uses `tipped_as` with its own role.
+/// A row's hover text cut to a few lines' worth, so a long note or a
+/// sub-agent's output doesn't fill the screen.
+fn clip_tip(text: &str) -> String {
+    const MAX: usize = 280;
+    if text.chars().count() <= MAX {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(MAX).collect();
+    format!("{}…", cut.trim_end())
+}
+
 pub(crate) fn tipped(
     el: Stateful<Div>,
     tip: impl Into<SharedString>,
@@ -2187,9 +2199,21 @@ impl SidePane {
         .tinted(pr_tint)
         .lead(is_commit.then(|| item.sha.clone()).flatten())
         .trailing(how)
-        .note(item.note.clone())
-        .detail(detail)
         .thumb(thumb);
+        // Pins and files are one line: a pin's note and where it is are on hover.
+        if matches!(index, "pinned" | "files") {
+            let tip: Vec<String> = [item.note.clone(), detail]
+                .into_iter()
+                .flatten()
+                .filter(|t| !t.is_empty())
+                .map(|t| clip_tip(&t))
+                .collect();
+            if !tip.is_empty() {
+                pr = pr.tip(tip.join("\n"));
+            }
+        } else {
+            pr = pr.note(item.note.clone()).detail(detail);
+        }
         if !is_commit {
             let (open, thread2) = (item.clone(), thread.clone());
             pr = pr.on_click(move |this, _window, cx| {
@@ -2480,7 +2504,7 @@ impl SidePane {
         // behind an ⓘ, showing an inline project brief (state, open questions
         // and tasks, open threads and compact links).
         for (index, row) in projects.iter().enumerate() {
-            list = list.child(self.project_block(row, index == 0, thread, p, cx));
+            list = list.child(self.project_block(row, index == 0, thread, p, window, cx));
         }
         if !scheduled.is_empty() {
             let folded = self.is_folded(fold::SCHEDULED);
@@ -2553,10 +2577,11 @@ impl SidePane {
                     .icon(symbol)
                     .tinted(color)
                     .trailing(Some(side::subagent_duration(s, now)))
-                    .detail(Some(side::subagent_detail(s)))
+                    // What it's doing or said is on hover, not under the title.
                     .tip(format!(
-                        "{}. Click to read its transcript.",
-                        side::subagent_status_text(s)
+                        "{}. Click to read its transcript.\n{}",
+                        side::subagent_status_text(s),
+                        clip_tip(&side::subagent_detail(s))
                     ))
                     .on_click({
                         let sub_id = s.id.clone();
@@ -2913,13 +2938,12 @@ impl SidePane {
                 list = list.child(
                     PaneRow::new(SharedString::from(format!("hl-edited-{path}")), title)
                         .icon(core::file_symbol(path))
-                        .detail(Some(core::text::folder(
-                            path,
-                            Some(&thread.cwd),
-                            &crate::files::home_dir(),
-                        )))
                         .indent()
-                        .tip("Open in its app")
+                        // Its folder is on hover, not under the name.
+                        .tip(format!(
+                            "{}\nOpen in its app",
+                            core::text::folder(path, Some(&thread.cwd), &crate::files::home_dir())
+                        ))
                         .drag((!thread.is_remote()).then(|| path.clone()))
                         .on_click(move |this, _window, cx| {
                             // Code to read in an editor, not to review. Another Mac's
@@ -3129,13 +3153,17 @@ impl SidePane {
             // Its menu was the thread's, gone with it (⌘N): kept, it would
             // come back over the thread later as if just opened.
             self.menu = None;
+            let note = match section {
+                HIGHLIGHTS => "Pick a thread to see its Highlights.",
+                FILES => "Pick a thread to see its Files.",
+                PATCHES => "Pick a thread to see its Patches.",
+                BROWSER => "Pick a thread to see its Browser.",
+                _ => "Pick a thread to see this panel.",
+            };
             return v_flex()
                 .size_full()
                 .bg(bg)
-                .child(crate::files::pane_note(
-                    "Pick a thread to see its Highlights.",
-                    p,
-                ))
+                .child(crate::files::pane_note(note, p))
                 .into_any_element();
         };
         // A section the thread no longer has (a panel its patch took away).

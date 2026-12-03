@@ -1,6 +1,8 @@
 // The review as a board (review-canvas.feature):
 // what the open review window's `canvas` says (review_window/canvas.rs,
 // `canvas_state`), and a mark drawn as the mouse would draw it.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +12,7 @@ import { okValue, sleep } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 import { reviewId } from './review.steps.ts';
 
-type CanvasState = { camera?: number[]; pageBounds?: number[]; on: boolean; stop: number; stops: number; lit: string; notesOn: boolean; agentMarks: number; tool: string; marks: string[]; mediaNotice?: string | null; playing?: string | null };
+type CanvasState = { engine?: string; flying?: boolean; camera?: number[]; pageBounds?: number[]; on: boolean; stop: number; stops: number; lit: string; notesOn: boolean; agentMarks: number; tool: string; marks: string[]; mediaNotice?: string | null; playing?: string | null; liveCards?: [number, number][]; cardScrolls?: [number, number, number][] | null };
 type WithCanvas = { status?: string; reply: string; error?: string; replyKeys?: boolean; pageKeys?: boolean; nativeKeyboard?: string; canvas?: CanvasState | null };
 
 async function board(world: ThreadbearWorld, cmd: Record<string, unknown> = {}): Promise<WithCanvas> {
@@ -92,7 +94,46 @@ When('I press {string} on the board', async function (this: ThreadbearWorld, tip
 });
 
 When('the board flies to option {string}, shot {int}', async function (this: ThreadbearWorld, id: string, shot: number) {
+  // Landed there before the next step: a wheel step that read the camera
+  // before the flight took it for a zoom (desktop.yml, 1 Dec 2026). On a Mac
+  // the board is WebKit's, and until it's up the app answers from its own
+  // board, which says it's there at once while WebKit's move is still queued.
+  // WebKit's lit turns when the flight sets off; flying says when it's landed.
+  const mac = process.platform === 'darwin';
+  const ours = (s: WithCanvas) => !mac || s.canvas?.engine === 'webkit';
+  await untilBoard(this, 'the WebKit board up', ours);
+  const option = id.charCodeAt(0) - 65;
+  const lit = shot === 1 ? `Opening(${option})` : `Shot(${option}, ${shot - 1})`;
   await board(this, { canvasGo: id, canvasShot: shot - 1 });
+  await untilBoard(this, `the board landed on ${id}'s shot ${shot}`, (s) => ours(s) && s.canvas?.lit === lit && s.canvas?.flying === false);
+});
+
+When('I play option {string}, shot {int} on the board', async function (this: ThreadbearWorld, id: string, shot: number) {
+  await board(this, { canvasPlay: [id.charCodeAt(0) - 65, shot - 1] });
+});
+
+When('I stop media on the board', async function (this: ThreadbearWorld) {
+  await board(this, { canvasStop: true });
+});
+
+When('I interact with HTML option {string}, shot {int} on the board', async function (this: ThreadbearWorld, id: string, shot: number) {
+  await board(this, { canvasActivate: [id.charCodeAt(0) - 65, shot - 1] });
+});
+
+Then('HTML option {string}, shot {int} is live on the board', async function (this: ThreadbearWorld, id: string, shot: number) {
+  const opt = id.charCodeAt(0) - 65;
+  const s = shot - 1;
+  await untilBoard(this, `HTML ${id} shot ${shot} live on the board`, (st) =>
+    st.canvas?.liveCards?.some(([o, sh]) => o === opt && sh === s) ?? false,
+  );
+});
+
+Then('the board tool is {string}', async function (this: ThreadbearWorld, tool: string) {
+  await untilBoard(this, `board tool ${tool}`, (s) => s.canvas?.tool === tool);
+});
+
+Then('the board activates HTML in place', async function (this: ThreadbearWorld) {
+  await untilBoard(this, 'HTML active in place', (s) => s.canvas?.playing === 'page');
 });
 
 Then('the board plays a clip in place', async function (this: ThreadbearWorld) {
@@ -181,11 +222,11 @@ Then('changing the HTML leaves a persistent dismissible media notice', async fun
     await this.app.do({cmd: 'mock', method: 'review', params: {threadId, review: fixture}});
     await untilBoard(this, 'the replaced page stopped', (s) => !s.canvas?.playing);
     await board(this, {canvasGo: 'B', canvasShot: 1});
-    await sleep(750);
-    await this.app.do({cmd: 'click', review: reviewId(this), tip: 'Interact with B. One picker, shot 2 here, sealed and offline'});
-    await untilBoard(this, 'the temporary HTML running', (s) => s.canvas?.playing === 'page');
+    await untilBoard(this, 'the temporary HTML live', (s) => s.canvas?.liveCards?.some(([o, sh]) => o === 1 && sh === 1) ?? false);
     fs.appendFileSync(page.path, '\n<!-- changed after activation -->');
-    await untilBoard(this, 'the changed page stopped with a media notice', (s) => !s.canvas?.playing && !!s.canvas?.mediaNotice?.includes('page changed'));
+    await untilBoard(this, 'the changed page revoked with a media notice', (s) =>
+      !(s.canvas?.liveCards?.some(([o, sh]) => o === 1 && sh === 1) ?? false) && !!s.canvas?.mediaNotice?.includes('page changed'),
+    );
     // A real refresh poll must keep the notice, and must not turn it into a
     // failed draft save with a retry button.
     await sleep(5500);
@@ -263,4 +304,171 @@ Then('a live HTML input cannot edit or submit the focused reply draft', async fu
     }
     if (!submitted) throw new Error('Cmd-Return stopped working in the genuine reply');
   } finally { await this.app.do({cmd: 'clipboard', set: clipboard}); }
+});
+
+// Real mouse-wheel notches over the middle of the review window (real-screen
+// runs only: they move the real pointer). After a fly to one shot, that's its card.
+const wheelFrom = new WeakMap<ThreadbearWorld, number[]>();
+async function stillCamera(world: ThreadbearWorld): Promise<number[]> {
+  let last = '';
+  let camera: number[] = [];
+  await untilBoard(world, 'the board still', (s) => {
+    camera = s.canvas?.camera ?? [];
+    const now = JSON.stringify(camera);
+    const still = now === last && camera.length === 3;
+    last = now;
+    return still;
+  });
+  return camera;
+}
+type WheelAt = 'middle' | 'beside';
+async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, start: WheelAt = 'middle', carryOn = false): Promise<void> {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.env.TB_REAL_SCREEN, '1', 'Real wheel events run only on a check host desktop');
+  const { guardInput, screenWindows, swiftTool } = await import('../tools/real-screen.ts');
+  await world.app.do({ cmd: 'front', review: reviewId(world) });
+  await sleep(400);
+  const pid = (world.app as unknown as { pid?: number }).pid;
+  assert.ok(pid, 'the app is running');
+  // Front to back, so the first big one of the app's is the review it just brought forward.
+  const win = screenWindows().find((w) => w.pid === pid && w.layer === 0 && w.alpha > 0 && w.frame[2]! >= 600 && w.frame[3]! >= 400);
+  assert.ok(win, 'the review window is on screen');
+  const [x, y, w, h] = win.frame as [number, number, number, number];
+  // The middle is the card a fly to one shot leaves there; beside it, near the
+  // window's left edge, is the board around it (a fresh wheel there zooms, which
+  // the scenario checks, so a card there fails rather than passes).
+  const point = (where: WheelAt): [number, number] => [Math.round(where === 'middle' ? x + w / 2 : x + 60), Math.round(y + h * 0.45)];
+  const at = point(start);
+  const then = point(start === 'middle' ? 'beside' : 'middle');
+  // The pointer in place first, and only then where the board sits: the
+  // pointer coming into the window can settle the board a little (16 points,
+  // 1 Dec), which isn't the wheel's doing.
+  guardInput(pid, [at]);
+  execFileSync(swiftTool('post-wheel'), [String(at[0]), String(at[1]), '0']);
+  await sleep(600);
+  wheelFrom.set(world, await stillCamera(world));
+  pageFrom.set(world, await cardScrolls(world).catch(() => []));
+  guardInput(pid, carryOn ? [at, then] : [at]);
+  // Down, away from the top a page opens at: up there it has nowhere to go.
+  // One notch on the board before carrying on over the card, so the zoom
+  // (anchored beside it) leaves the card under the middle.
+  const first = carryOn && start === 'beside' ? '-1' : '-3';
+  const args = [String(at[0]), String(at[1]), first, ...(withCommand ? ['cmd'] : [])];
+  if (carryOn) args.push('then', String(then[0]), String(then[1]), '-4');
+  execFileSync(swiftTool('post-wheel'), args);
+  await sleep(500);
+}
+When('I turn the mouse wheel over the middle of the board', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false);
+});
+When('I turn the mouse wheel with Command over the middle of the board', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, true);
+});
+When('I spin the mouse wheel over the middle of the board and carry on beside it', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false, 'middle', true);
+});
+When('I spin the mouse wheel beside the middle of the board and carry on over it', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false, 'beside', true);
+});
+When('I turn the mouse wheel beside the middle of the board', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false, 'beside');
+});
+
+// Mike's own flick, replayed (features/tools/wheel-flick.tsv): his wheel,
+// smoothed by his Mikey Mouse tool, sends a big first step, then a tail that
+// coasts down to nothing over 0.8 s, with no phase to tell them apart. Even
+// notches never showed what he hit on 2 Dec.
+// A real flick zooms the board a long way, which slides the card under the
+// window's middle, so this aims at the card's left edge: just outside it
+// (the board) and just inside it (the page), which stay either side of it
+// while the board zooms out round the outside point.
+type FlickAt = 'outside' | 'inside';
+async function flickBesideCard(world: ThreadbearWorld, start: FlickAt, moveAtMs?: number, againAtMs?: number): Promise<void> {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.env.TB_REAL_SCREEN, '1', 'Real wheel events run only on a check host desktop');
+  const { guardInput, screenWindows, swiftTool } = await import('../tools/real-screen.ts');
+  await world.app.do({ cmd: 'front', review: reviewId(world) });
+  await sleep(400);
+  const pid = (world.app as unknown as { pid?: number }).pid;
+  assert.ok(pid, 'the app is running');
+  const win = screenWindows().find((w) => w.pid === pid && w.layer === 0 && w.alpha > 0 && w.frame[2]! >= 600 && w.frame[3]! >= 400);
+  assert.ok(win, 'the review window is on screen');
+  const card = ((await board(world)).canvas as { stopInWindow?: number[] } | undefined)?.stopInWindow;
+  assert.ok(card?.length === 4, 'the board says where its card sits');
+  const [cx, cy, , ch] = card as [number, number, number, number];
+  const rowY = Math.round(win.frame[1]! + cy + ch * 0.45);
+  const point = (at: FlickAt): [number, number] => [Math.round(win.frame[0]! + cx + (at === 'outside' ? -30 : 40)), rowY];
+  const from = point(start);
+  const to = point(start === 'outside' ? 'inside' : 'outside');
+  guardInput(pid, moveAtMs === undefined ? [from] : [from, to]);
+  execFileSync(swiftTool('post-wheel'), [String(from[0]), String(from[1]), '0']);
+  await sleep(600);
+  wheelFrom.set(world, await stillCamera(world));
+  pageFrom.set(world, await cardScrolls(world).catch(() => []));
+  const args = ['flick', path.join(import.meta.dirname, '../tools/wheel-flick.tsv'), String(from[0]), String(from[1])];
+  if (moveAtMs !== undefined) args.push('move', String(moveAtMs), String(to[0]), String(to[1]));
+  if (againAtMs !== undefined) args.push('again', String(againAtMs));
+  execFileSync(swiftTool('post-wheel'), args);
+  await sleep(800);
+}
+// 120 ms in: past the finger's steps, the tail still coasting.
+When('I flick the wheel on the board beside the card and move onto the card as it coasts', async function (this: ThreadbearWorld) {
+  await flickBesideCard(this, 'outside', 120);
+});
+When('I flick the wheel on the board beside the card, move onto the card and flick again', async function (this: ThreadbearWorld) {
+  await flickBesideCard(this, 'outside', 150, 300);
+});
+When('I flick the wheel on the card and move off it as it coasts', async function (this: ThreadbearWorld) {
+  await flickBesideCard(this, 'inside', 120);
+});
+// The wheel handed to the board window's own event dispatch (the automation
+// build's canvasWheel), the pointer left where it is, so no real screen is
+// needed: Mike, 1 Dec 2026, a wheel over a scrollable card did nothing until
+// he clicked it, and "the board kept its zoom" alone passes a dead wheel too.
+const pageFrom = new WeakMap<ThreadbearWorld, [number, number, number][]>();
+async function cardScrolls(world: ThreadbearWorld): Promise<[number, number, number][]> {
+  // The app reads each page a call behind, so ask until two answers agree.
+  let last = '';
+  let now: [number, number, number][] = [];
+  await untilBoard(world, 'the cards\' pages still', (s) => {
+    now = s.canvas?.cardScrolls ?? [];
+    const same = JSON.stringify(now) === last && now.length > 0;
+    last = JSON.stringify(now);
+    return same;
+  });
+  return now;
+}
+When('the mouse wheel turns over the middle of the board, with nothing clicked', async function (this: ThreadbearWorld) {
+  wheelFrom.set(this, await stillCamera(this));
+  pageFrom.set(this, await cardScrolls(this));
+  await board(this, { canvasWheel: [0.5, 0.5, -4] });
+  await sleep(600);
+});
+Then('HTML option {string}, shot {int} scrolled its own page', async function (this: ThreadbearWorld, id: string, shot: number) {
+  const opt = id.charCodeAt(0) - 65;
+  const at = (list: [number, number, number][]) => list.find(([o, sh]) => o === opt && sh === shot - 1)?.[2];
+  const before = at(pageFrom.get(this) ?? []);
+  assert.notEqual(before, undefined, `HTML ${id} shot ${shot} never said how far it had scrolled`);
+  await untilBoard(this, `HTML ${id} shot ${shot}'s page scrolled from ${before}`, (s) => (at(s.canvas?.cardScrolls ?? []) ?? 0) > before!);
+});
+Then('HTML option {string}, shot {int} kept its own page where it was', async function (this: ThreadbearWorld, id: string, shot: number) {
+  const opt = id.charCodeAt(0) - 65;
+  const at = (list: [number, number, number][]) => list.find(([o, sh]) => o === opt && sh === shot - 1)?.[2];
+  const before = at(pageFrom.get(this) ?? []);
+  assert.notEqual(before, undefined, `HTML ${id} shot ${shot} never said how far it had scrolled`);
+  assert.equal(at(await cardScrolls(this)), before, `HTML ${id} shot ${shot}'s page scrolled under a flick that began on the board`);
+});
+Then('the board kept its zoom', async function (this: ThreadbearWorld) {
+  const before = wheelFrom.get(this);
+  assert.ok(before, 'no wheel was turned');
+  const after = await stillCamera(this);
+  assert.equal(after[0], before[0], `The board zoomed under a plain wheel over scrollable HTML (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
+  assert.equal(after[1], before[1], `The board panned horizontally under a wheel over scrollable HTML (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
+  assert.equal(after[2], before[2], `The board panned vertically under a wheel over scrollable HTML (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
+});
+Then('the board zoomed', async function (this: ThreadbearWorld) {
+  const before = wheelFrom.get(this);
+  assert.ok(before, 'no wheel was turned');
+  const after = await stillCamera(this);
+  assert.notEqual(after[0], before[0], `The wheel never zoomed the board (${JSON.stringify(after)})`);
 });

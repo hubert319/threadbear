@@ -226,13 +226,13 @@ export type ThreadStatus = 'idle' | 'starting' | 'running' | 'waiting' | 'error'
 
 // Who archived a thread, and how Mike said it went (Who archived a thread).
 export type ArchivedBy = 'mike' | 'agent' | 'threadbear';
-// The last two are the inboxGuess experiment's (runner/inbox-guess.ts):
-// whether he needed to see the thread at all, from the Archive menu.
+// The last three were from the retired inboxGuess Archive menu (kept so older
+// archived threads still decode and render their verdicts).
 export type ArchiveVerdict = 'worked' | 'didntWork' | 'notNeeded' | 'didntNeedToSee' | 'gladISaw' | 'notSure';
 export const ARCHIVE_VERDICTS: readonly ArchiveVerdict[] = ['worked', 'didntWork', 'notNeeded', 'didntNeedToSee', 'gladISaw', 'notSure'];
-// Mike's word as he brings a thread back out of the archive: the
-// quietInboxMine experiment archived it and he should have been shown it
-// (runner/inbox-guess.ts, docs/protocol/threads.md "Inbox guess").
+// Mike's word as he brings a thread back out of the archive: Quiet inbox
+// archived it and he should have been shown it (runner/inbox-guess.ts,
+// docs/protocol/threads.md "Inbox guess").
 export type UnarchiveVerdict = 'shouldHaveShown';
 export const UNARCHIVE_VERDICTS: readonly UnarchiveVerdict[] = ['shouldHaveShown'];
 
@@ -307,8 +307,8 @@ export type ThreadSummary = {
   // on how it went; only while archivedAt is set (Who archived a thread).
   archivedBy?: ArchivedBy;
   archiveVerdict?: ArchiveVerdict;
-  // Archived by the quietInboxMine experiment, as a model guessed Mike
-  // didn't need to see it: when, and the model's one-line why. Only while
+  // Archived by Quiet inbox (Settings.quietInbox), as a strong model guessed
+  // you didn't need to see it: when, and the model's one-line why. Only while
   // it's still archived by Threadbear (docs/protocol/threads.md, "Inbox guess").
   quietlyArchived?: { at: string; why: string };
   starredAt?: string; // in the Starred section above the Inbox, unless archived
@@ -421,6 +421,12 @@ export type ThreadStartedBy = {
   threadId?: string; // the thread that started it (thread, librarian)
   threadTitle?: string; // that thread's title then
   why?: string; // a few words: why it exists, then how it came out
+  // kind schedule: the thread that made the schedule (its createdBy), absent
+  // when Mike did, and the threads that changed what it sends, where or
+  // when since (kept beside schedules.json, schedule-authors.json). Not
+  // drawn; the memory vault's threadTaint follows them.
+  scheduledBy?: string;
+  editedBy?: string[];
 };
 
 // Projects (docs/protocol/projects.md, "Projects"): a grouping above folders that
@@ -458,39 +464,8 @@ export type Project = {
   stateUpdatedAt?: string;
   archived?: boolean;
   icon?: ProjectIcon;
-  // A Notion page (or database) with the project's task board on it, and
-  // the board as last read (see "Project tasks").
-  notion?: string;
-  tasks?: ProjectTasks;
   threadCount: number;
   lastActivityAt?: string;
-};
-
-// A project's task board, read from the Notion database on its page.
-// Notion is where it's changed; Threadbear only shows it.
-export type ProjectTasks = {
-  url: string; // the database (or page) to open in Notion
-  columns: TaskColumn[]; // the Status options, in Notion's order
-  items: ProjectTask[];
-  fetchedAt?: string; // absent while the first read is going
-  loading?: boolean; // the first read hasn't come back yet
-  error?: string; // the last read failed; columns and items are the last good ones
-  more?: boolean; // more than 100 rows: only the first 100 are here
-};
-
-// A Status option. kind is Notion's group for it: To do, In progress
-// or Complete.
-export type TaskColumn = { name: string; kind: 'todo' | 'doing' | 'done'; color?: string };
-
-export type ProjectTask = {
-  id: string; // the Notion page id
-  title: string;
-  url: string;
-  status: string; // a column's name, or empty
-  who: string[];
-  due?: string; // ISO date
-  dueEnd?: string;
-  thread?: string; // a Threadbear thread id (or prefix) working on it
 };
 
 // A place Mike goes for a project: its live site, admin page, dashboard,
@@ -637,7 +612,7 @@ export type PatchInfo = {
   // run as code").
   editsAsk?: string;
   // A project's patch file that isn't trusted yet, so wasn't loaded and
-  // gives nothing (docs/protocol/trust.md, "Trusting a folder's patches"): "new"
+  // gives nothing (docs/protocol/trust.md, "Trusting a repo's patches"): "new"
   // when nothing from its folder is trusted, "changed" when an earlier
   // version was. `hash` is the version patches.trust would trust.
   untrusted?: 'new' | 'changed';
@@ -651,11 +626,13 @@ export type PatchInfo = {
   iconFile?: string; // or its picture (absolute path: an image or a .app)
 };
 
-// What changed in a waiting patch since the version last trusted in its
-// folder (docs/protocol/trust.md, "What changed").
+// What changed in a waiting patch of a trusted repo: the scripts it runs
+// by themselves since they were approved, or why its folder waits again
+// (docs/protocol/trust.md, "What changed").
 export type PatchChanges = {
   since?: string; // ISO time that version was trusted
   recheck?: true; // nothing on record, and all that was trusted there was before 6 Nov's change to how patches are checked
+  note?: string; // why a trusted repo's patch folder waits for you again (written while a thread without Full access could have, or moved in from another Mac), in words
   files?: {
     path: string; // relative to the folder holding .threadbear/ (absolute outside it)
     was: 'changed' | 'added' | 'removed'; // added: now in the hash, not then (a new helper, or one Threadbear now follows)
@@ -905,7 +882,7 @@ export type EventBody =
   | { type: 'button.updated'; button: ReplyButton }
   // origin is set only on messages the runner sent by itself (the resume
   // after a restart).
-  | { type: 'user.message'; text: string; images: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; sentAs?: string }
+  | { type: 'user.message'; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; sentAs?: string }
   // summary: the turn's summary, written by the runner from end_turn
   // givesWay: the turn's summary, with bullet replies off: any message of
   // the turn is the reply over it, however short
@@ -928,7 +905,9 @@ export type EventBody =
     }
   // One per file: a repeated path on the same itemId replaces that file's
   // diff, a new path adds one.
-  | { type: 'edit.diff'; itemId: string; path: string; hunks: Hunk[] }
+  // moved: it came with the thread from another runner, whose paths these
+  // are: shown, but an edit of an earlier message never undoes it here.
+  | { type: 'edit.diff'; itemId: string; path: string; hunks: Hunk[]; moved?: true }
   | {
       type: 'approval.requested';
       approvalId: string;
@@ -985,10 +964,13 @@ export type EventBody =
   // turn, which opens a turn that's had its end_turn again (needs.ts,
   // takenEndTurn).
   // login: the thread's login ran out and it moved, is waiting for room,
-  // or was told not to wait (runner/pools.ts). The only notes the backend
-  // gets (sync.ts toMessageDoc), so another Mac can say a thread changed
-  // login by itself.
-  | { type: 'system.note'; text: string; wake?: true; login?: true; savedMessage?: true; supersededReminder?: string }
+  // or was told not to wait (runner/pools.ts). folder: its folder had gone,
+  // so it moved to the default one (runner.ts leaveMissingFolder). Notes the
+  // backend gets (sync.ts toMessageDoc), so another Mac, the phone and the
+  // website can say what a thread did by itself. queuedUserInput: the note
+  // recovery leaves for queued messages a restart stopped, true when any was
+  // someone's own (restart.ts).
+  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; supersededReminder?: string; queuedUserInput?: boolean }
   | { type: 'error'; message: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.
@@ -1097,6 +1079,8 @@ export type Schedule = {
   // threads on, as the picker's heading had it (else the model's kind).
   provider?: Provider;
   model?: string;
+  // With a named pool and model: use the rest of the pool if this model runs out.
+  modelFallback?: boolean;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;
   // Each thread it starts begins starred (the Starred section above the
@@ -1126,6 +1110,8 @@ export type Schedule = {
   runnerName?: string;
   runnerIcon?: string; // its SF Symbol (RunnerInfo.icon)
   runRequestedAt?: string;
+  runRequestedAuthority?: string;
+  runRequestedBy?: PermissionMode;
 };
 
 // Who sent a message when it wasn't a person or a client: the runner by
