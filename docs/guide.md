@@ -1301,7 +1301,9 @@ From the top, and only when there's something to show:
   check, an open review thread, changes asked for, or a new review or
   comment from someone else goes to the thread as a message to fix it. If
   `~/.threadbear/pr-auto-fix.md` is there, the message says to follow its
-  rules. Once the PR is approved, the thread asks you whether to merge it:
+  rules. A conflict or an out-of-date branch is fixed by rebasing onto
+  the base branch and pushing with `--force-with-lease`, never by a merge
+  or a plain force push. Once the PR is approved, the thread asks you whether to merge it:
   it never merges by itself. While all the PRs a thread watches wait for
   review, the thread snoozes for a day. A thread on Auto can turn the wand
   on for its own PRs.

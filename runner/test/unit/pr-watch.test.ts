@@ -37,6 +37,7 @@ test('a new problem sends its thread one fix message, once', () => {
   assert.equal(a.thread, 't1');
   assert.match((a as { text: string }).text, /^PR watch: api#12 \(https:\/\/github.com\/acme\/api\/pull\/12\) has CI failing, unresolved review threads\. /);
   assert.match((a as { text: string }).text, /read the rules in ~\/\.threadbear\/pr-auto-fix\.md/);
+  assert.match((a as { text: string }).text, /rebase the PR branch onto its base branch and push with `git push --force-with-lease`\. Never merge the PR, never merge the base branch into the PR branch, never amend, and never plain `--force`\./);
   Object.assign(state[KEY]!, a.done);
   assert.equal(plan(state, prs, () => idle, NOW).actions.length, 0, 'already sent');
 });
