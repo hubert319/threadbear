@@ -185,3 +185,12 @@ test("create_thread and update_thread: a refusal comes before the card, so the u
   assert.equal(s.h.events(s.me.id).filter((e) => e.type === 'approval.requested').length, before, 'no card');
   assert.equal(s.rec(s.me.id).chrome, undefined);
 });
+
+test("a thread held back by outside content starts its CLI without Chrome, even on Full", () => {
+  const s = setup();
+  const t = s.h.runner.create({ text: "New mail", accountId: "claude-3", cwd: s.work, permissionMode: "full", chrome: true, outside: "email" }).thread;
+  assert.equal(s.rec(t.id).chrome, true, "the setting stays for when the hold lifts");
+  const opts = s.sessionsOf(t.id)[0].opts;
+  assert.equal(opts.outside, true);
+  assert.equal(opts.chrome, undefined);
+});

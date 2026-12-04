@@ -3544,9 +3544,9 @@ export class Runner {
       model: rec.model,
       effort: rec.effort,
       permissionMode: this.modeOf(rec),
-      // Chrome goes by the mode the thread really runs on: a thread held back
-      // by outside content runs on Auto, where Chrome stays off.
-      ...(chromeAllowed({ chrome: rec.chrome, permissionMode: this.modeOf(rec) }) ? { chrome: true } : {}),
+      // Chrome has the user's logins: off while outside content holds the
+      // thread back (runner/outside.ts), whatever mode it's held to.
+      ...(!rec.outside && chromeAllowed({ chrome: rec.chrome, permissionMode: this.modeOf(rec) }) ? { chrome: true } : {}),
       ...(rec.outside ? { outside: true } : {}),
       sessionId: rec.nativeSessionId!,
       resume,
