@@ -96,8 +96,7 @@ export const newThreadsPart = {
     // held back until Mike writes there (runner/outside.ts). A thread that
     // a held-back one starts is held back too.
     outside?: string;
-  // After createAfterModelProbe's probe: a list still unreadable no longer holds the pick.
-  }, { probed }: { probed?: boolean } = {}): { thread: ThreadSummary; turnId: string } {
+  }, { probed }: { probed?: ReadonlySet<string> } = {}): { thread: ThreadSummary; turnId: string } {
     if (!params.text && !params.images?.length && !params.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
     checkImages(params.images ?? []);
     checkVideos(params.videos ?? []);
@@ -260,7 +259,7 @@ export const newThreadsPart = {
     coordinatorHelperFor?: string;
     id?: string;
     keepPick?: boolean;
-  }, warmId?: string, probed?: boolean): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
+  }, warmId?: string, probed?: ReadonlySet<string>): { st: ThreadState; notes: string[]; loginNote?: string; spare?: Spare } {
     // A request waiting for model catalogs can try again with the warm CLI.
     const warm = warmId && this.spare?.id === warmId && !this.threads.has(warmId) ? this.spare : undefined;
     let draft;
@@ -317,7 +316,7 @@ export const newThreadsPart = {
     chrome?: boolean;
     coordinatorHelperFor?: string;
     id?: string;
-  }, ids?: { id: string; sessionId: string }, probed?: boolean): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
+  }, ids?: { id: string; sessionId: string }, probed?: ReadonlySet<string>): { rec: ThreadRecord; account: Account; poolId?: string; notes: string[]; loginNote?: string } {
     // A box runs one thread (docs/virtual-runners.md, decision 1): only that
     // one, once, under its own id. Anything else asks the main Mac
     // (create_thread from a box files a request, as from any runner key).
