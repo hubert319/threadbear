@@ -94,7 +94,7 @@ function settingsSayNotSubscription(file: string): boolean {
   return NOT_SUBSCRIPTION_VARS.some((k) => env[k]);
 }
 
-export function subscriptionSignIn(account: Account, env: Record<string, string | undefined>, managed = MANAGED_SETTINGS): boolean {
+function subscriptionSignIn(account: Account, env: Record<string, string | undefined>, managed = MANAGED_SETTINGS): boolean {
   if (NOT_SUBSCRIPTION_VARS.some((k) => env[k])) return false;
   const configDir = account.configDir || path.join(os.homedir(), '.claude');
   return ![path.join(configDir, 'settings.json'), managed].some(settingsSayNotSubscription);
@@ -588,7 +588,7 @@ type WaitingCard = { toolUseId: string; queued: QueuedCall[]; grants: Map<string
 export const QUEUED_DENIED = 'The user said no to this call on its permission card. It is their decision, not an error or a hook failing, so don\'t retry it: ask them how to proceed.';
 
 const CHROME_TOOLS = 'mcp__claude-in-chrome__';
-export const CHROME_IN_AUTO = "Claude in Chrome is off while this thread is on Auto, as Auto reads untrusted text and Chrome has the user's logins.";
+const CHROME_IN_AUTO = "Claude in Chrome is off while this thread is on Auto, as Auto reads untrusted text and Chrome has the user's logins.";
 
 class ClaudeSession implements AgentSession {
   private opts: StartSessionOptions;
